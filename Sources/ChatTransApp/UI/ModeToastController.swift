@@ -22,7 +22,7 @@ public final class ModeToastController {
         panel.level = .statusBar
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
 
         effectView.material = .hudWindow
         effectView.blendingMode = .behindWindow

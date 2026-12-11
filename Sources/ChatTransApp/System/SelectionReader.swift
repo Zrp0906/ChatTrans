@@ -12,27 +12,33 @@ public enum SelectionReader {
     }
 
     public static func readSelectedText() async -> String? {
-        // 1. Direct Accessibility selection read (fast & zero clipboard touch)
-        if let axText = readSelectedTextViaAX(), !axText.isEmpty {
-            return axText
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let myBundleID = Bundle.main.bundleIdentifier
+
+        // 1. Direct Accessibility selection read off the Main Thread with strict 150ms timeout
+        if let frontApp, frontApp.bundleIdentifier != myBundleID {
+            let axText = await Task.detached(priority: .userInitiated) {
+                readSelectedTextViaAX(app: frontApp)
+            }.value
+            if let axText, !axText.isEmpty {
+                return axText
+            }
         }
 
         // 2. Fallback: lossless Cmd+C copy + restore original clipboard
         return await readSelectedTextViaClipboardFallback()
     }
 
-    private static func readSelectedTextViaAX() -> String? {
+    nonisolated private static func readSelectedTextViaAX(app: NSRunningApplication) -> String? {
         guard AccessibilityPermission.isTrusted else { return nil }
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.bundleIdentifier != Bundle.main.bundleIdentifier else {
-            return nil
-        }
 
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        if InputFocusMonitor.customCanvasChatBundleIDs.contains(app.bundleIdentifier ?? "") {
-            AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        }
+        AXSafeHelper.configureTimeouts(for: axApp, seconds: 0.15)
+        AXSafeHelper.enableManualAccessibilityOnceIfNeeded(
+            pid: app.processIdentifier,
+            bundleID: app.bundleIdentifier ?? "",
+            axApp: axApp
+        )
 
         var focusedVal: CFTypeRef?
         var targetElement: AXUIElement?
@@ -42,6 +48,7 @@ public enum SelectionReader {
             targetElement = unsafeBitCast(obj, to: AXUIElement.self)
         } else {
             let systemWide = AXUIElementCreateSystemWide()
+            AXSafeHelper.configureTimeouts(for: systemWide, seconds: 0.15)
             var sysVal: CFTypeRef?
             if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &sysVal) == .success,
                let obj = sysVal,
@@ -51,6 +58,7 @@ public enum SelectionReader {
         }
 
         guard let element = targetElement else { return nil }
+        AXSafeHelper.configureTimeouts(for: element, seconds: 0.15)
 
         // Never read selected text from secure password fields
         var roleVal: CFTypeRef?
@@ -104,7 +112,8 @@ public enum SelectionReader {
     }
 
     private static func postTaggedCmdC() {
-        guard let source = CGEventSource(stateID: .hidSystemState),
+        // Use .privateState so ⌘ flag can never stick in global HID state
+        guard let source = CGEventSource(stateID: .privateState),
               let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false) else {
             return
@@ -113,8 +122,8 @@ public enum SelectionReader {
         up.flags = .maskCommand
         down.setIntegerValueField(.eventSourceUserData, value: TypingInterceptTap.syntheticEventTag)
         up.setIntegerValueField(.eventSourceUserData, value: TypingInterceptTap.syntheticEventTag)
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        down.post(tap: .cgSessionEventTap)
+        up.post(tap: .cgSessionEventTap)
     }
 
     private static func capturePasteboard(_ pasteboard: NSPasteboard) -> PasteboardSnapshot {

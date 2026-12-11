@@ -83,17 +83,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self.typingTap?.setArmed(shouldArm)
         }
 
-        // First letter typed in a focused chat box -> pop up staging bar right above the caret/input box
+        // First letter typed in a focused chat box -> pop up staging bar using cached anchor (zero Main Thread AX IPC!)
         tap.onTypingStarted = { [weak self] in
             guard let self else { return }
             guard ConfigStore.shared.config.isTranslationModeEnabled,
-                  self.settingsController?.isKeyWindow != true else {
+                  self.settingsController?.isKeyWindow != true,
+                  self.mainWindowController?.isKeyWindow != true else {
                 self.typingTap?.cancelHandoff()
                 return
             }
 
-            let targetApp = self.focusMonitor?.currentInput?.app ?? NSWorkspace.shared.frontmostApplication
-            let anchor = CaretLocator.locateActiveInput(frontmostApp: targetApp)
+            let cachedInput = self.focusMonitor?.currentInput
+            let targetApp = cachedInput?.app ?? NSWorkspace.shared.frontmostApplication
+            let anchor = cachedInput?.anchor ?? CaretLocator.Anchor(
+                rect: NSRect(x: NSEvent.mouseLocation.x - 20, y: NSEvent.mouseLocation.y - 10, width: 40, height: 24),
+                source: .mouseFallback
+            )
             self.selectionPopupController?.dismiss(restorePreviousApp: false)
             self.stagingController?.presentForTyping(targetApp: targetApp, anchor: anchor)
         }

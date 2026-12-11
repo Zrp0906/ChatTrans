@@ -67,7 +67,8 @@ public enum TextInjector {
     }
 
     private static func postKeyCombo(keyCode: CGKeyCode, flags: CGEventFlags) {
-        guard let source = CGEventSource(stateID: .hidSystemState),
+        // Use .privateState so synthetic modifier flags (e.g. ⌘) can NEVER leak or stick in global HID state!
+        guard let source = CGEventSource(stateID: .privateState),
               let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
             return
@@ -76,8 +77,8 @@ public enum TextInjector {
         keyUp.flags = flags
         keyDown.setIntegerValueField(.eventSourceUserData, value: TypingInterceptTap.syntheticEventTag)
         keyUp.setIntegerValueField(.eventSourceUserData, value: TypingInterceptTap.syntheticEventTag)
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
+        keyDown.post(tap: .cgSessionEventTap)
+        keyUp.post(tap: .cgSessionEventTap)
     }
 
     private static func capturePasteboard(_ pasteboard: NSPasteboard) -> PasteboardSnapshot {

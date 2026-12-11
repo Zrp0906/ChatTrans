@@ -102,6 +102,7 @@ public final class SelectionTriggerMonitor {
             return
         }
 
+        let primaryHeight = CaretLocator.resolvePrimaryScreenHeight()
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 55_000_000)
             guard let self, self.isRunning else { return }
@@ -110,28 +111,38 @@ public final class SelectionTriggerMonitor {
                 return
             }
 
-            if self.shouldArmEnterForSelection(in: currentFront, mouseUpAppKitPoint: upPoint) {
+            let shouldArm = await Task.detached(priority: .utility) {
+                Self.shouldArmEnterForSelection(
+                    in: currentFront,
+                    mouseUpAppKitPoint: upPoint,
+                    primaryScreenHeight: primaryHeight
+                )
+            }.value
+
+            guard self.isRunning else { return }
+            if shouldArm {
                 self.armTemporarily()
             }
         }
     }
 
-    /// Avoids hijacking bare Enter when the user is selecting text inside an editable chat composer or code editor.
-    private func shouldArmEnterForSelection(in app: NSRunningApplication, mouseUpAppKitPoint: NSPoint) -> Bool {
+    /// Runs off the Main Thread with strict 150ms AX timeouts so a busy app never blocks UI or input.
+    nonisolated private static func shouldArmEnterForSelection(
+        in app: NSRunningApplication,
+        mouseUpAppKitPoint: NSPoint,
+        primaryScreenHeight: CGFloat
+    ) -> Bool {
         guard AccessibilityPermission.isTrusted else { return false }
         let bundleID = app.bundleIdentifier ?? ""
 
-        // In split/custom chat apps like WeChat, only arm bare Enter when selecting in the upper message-history area
-        // (above the bottom ~155pt composer). Users can still press ⌥D anywhere including inside the composer!
         if InputFocusMonitor.customCanvasChatBundleIDs.contains(bundleID) {
-            if let winAppKit = focusedWindowAppKitFrame(for: app) {
+            if let winAppKit = focusedWindowAppKitFrame(for: app, primaryScreenHeight: primaryScreenHeight) {
                 let composerTopY = winAppKit.minY + 155
                 return mouseUpAppKitPoint.y > composerTopY && winAppKit.contains(mouseUpAppKitPoint)
             }
             return true
         }
 
-        // For standard native/Chrome/Electron apps: arm bare Enter only when NOT inside an editable text input
         return !InputFocusMonitor.isStandardEditableFocused(in: app)
     }
 
@@ -146,8 +157,12 @@ public final class SelectionTriggerMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: item)
     }
 
-    private func focusedWindowAppKitFrame(for app: NSRunningApplication) -> NSRect? {
+    nonisolated private static func focusedWindowAppKitFrame(
+        for app: NSRunningApplication,
+        primaryScreenHeight: CGFloat
+    ) -> NSRect? {
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXSafeHelper.configureTimeouts(for: axApp, seconds: 0.15)
         var winVal: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winVal) == .success,
               let winObj = winVal,
@@ -155,6 +170,7 @@ public final class SelectionTriggerMonitor {
             return nil
         }
         let win = unsafeBitCast(winObj, to: AXUIElement.self)
+        AXSafeHelper.configureTimeouts(for: win, seconds: 0.15)
         var posVal: CFTypeRef?
         var sizeVal: CFTypeRef?
         guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posVal) == .success,
@@ -170,9 +186,7 @@ public final class SelectionTriggerMonitor {
               AXValueGetValue(unsafeBitCast(sObj, to: AXValue.self), .cgSize, &size) else {
             return nil
         }
-        let primaryScreen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first
-        let primaryHeight = primaryScreen?.frame.height ?? 900
-        let appKitY = primaryHeight - (origin.y + size.height)
+        let appKitY = primaryScreenHeight - (origin.y + size.height)
         return NSRect(x: origin.x, y: appKitY, width: size.width, height: size.height)
     }
 }

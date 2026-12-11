@@ -21,63 +21,107 @@ public enum AccessibilityPermission {
     }
 }
 
+/// Thread-safe helper that applies strict AX IPC timeouts (0.15s) and sets `AXManualAccessibility` at most once per PID.
+/// Never sets `AXEnhancedUserInterface` (which can break macOS Spaces switching and animations).
+enum AXSafeHelper {
+    private static let lock = NSLock()
+    private static var manualAXEnabledPIDs = Set<pid_t>()
+
+    /// Chromium / Electron bundle prefixes where one-time `AXManualAccessibility` enables web input exposure cleanly.
+    private static let chromiumBundleHints: [String] = [
+        "com.google.Chrome",
+        "com.microsoft.edgemac",
+        "com.brave.Browser",
+        "company.thebrowser.Browser",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.Discord",
+        "com.microsoft.VSCode",
+        "notion.id",
+        "com.electron."
+    ]
+
+    static func configureTimeouts(for element: AXUIElement, seconds: Float = 0.15) {
+        AXUIElementSetMessagingTimeout(element, seconds)
+    }
+
+    static func enableManualAccessibilityOnceIfNeeded(pid: pid_t, bundleID: String, axApp: AXUIElement) {
+        let matchesChromium = chromiumBundleHints.contains(where: { bundleID.hasPrefix($0) || bundleID.contains("Electron") })
+        guard matchesChromium else { return }
+
+        lock.lock()
+        let alreadyDone = !manualAXEnabledPIDs.insert(pid).inserted
+        if manualAXEnabledPIDs.count > 128 {
+            manualAXEnabledPIDs.removeAll()
+            manualAXEnabledPIDs.insert(pid)
+        }
+        lock.unlock()
+
+        if !alreadyDone {
+            AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+    }
+}
+
 /// Locates the active chat text caret or input box via Accessibility before our staging panel takes focus.
 public enum CaretLocator {
-    public enum AnchorSource {
+    public enum AnchorSource: Sendable {
         case exactCaret
         case focusedInputBox
         case focusedWindow
         case mouseFallback
     }
 
-    public struct Anchor {
+    public struct Anchor: Sendable {
         /// Anchor rectangle in AppKit global screen coordinates (origin at bottom-left of primary screen).
         public let rect: NSRect
         public let source: AnchorSource
     }
 
-    /// MUST be called BEFORE activating our own app so `kAXFocusedApplicationAttribute` still points to the chat app.
-    public static func locateActiveInput(frontmostApp: NSRunningApplication? = nil) -> Anchor {
+    /// MUST be called BEFORE activating our own app so the target chat app still owns focus.
+    /// Uses a strict 150ms AX IPC timeout so a busy external app can never stall ChatTrans.
+    public static func locateActiveInput(frontmostApp: NSRunningApplication? = nil, primaryScreenHeight: CGFloat? = nil) -> Anchor {
         let app = frontmostApp ?? NSWorkspace.shared.frontmostApplication
         let bundleID = app?.bundleIdentifier ?? ""
         let isCustomCanvasChat = InputFocusMonitor.customCanvasChatBundleIDs.contains(bundleID)
+        let primaryHeight = primaryScreenHeight ?? resolvePrimaryScreenHeight()
 
         if AccessibilityPermission.isTrusted {
             let appElement: AXUIElement?
             if let pid = app?.processIdentifier {
-                appElement = AXUIElementCreateApplication(pid)
+                let elem = AXUIElementCreateApplication(pid)
+                AXSafeHelper.configureTimeouts(for: elem, seconds: 0.15)
+                AXSafeHelper.enableManualAccessibilityOnceIfNeeded(pid: pid, bundleID: bundleID, axApp: elem)
+                appElement = elem
             } else {
                 let systemWide = AXUIElementCreateSystemWide()
+                AXSafeHelper.configureTimeouts(for: systemWide, seconds: 0.15)
                 var appValue: CFTypeRef?
                 if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appValue) == .success,
                    let appObj = appValue,
                    CFGetTypeID(appObj) == AXUIElementGetTypeID() {
-                    appElement = unsafeBitCast(appObj, to: AXUIElement.self)
+                    let elem = unsafeBitCast(appObj, to: AXUIElement.self)
+                    AXSafeHelper.configureTimeouts(for: elem, seconds: 0.15)
+                    appElement = elem
                 } else {
                     appElement = nil
                 }
             }
 
             if let appElement {
-                AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-                if isCustomCanvasChat {
-                    AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-                }
-
                 // 1. Inspect focused UI element (text caret or text input box)
                 var focusedValue: CFTypeRef?
                 if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedValue) == .success,
                    let elemObj = focusedValue,
                    CFGetTypeID(elemObj) == AXUIElementGetTypeID() {
                     let focusedElement = unsafeBitCast(elemObj, to: AXUIElement.self)
+                    AXSafeHelper.configureTimeouts(for: focusedElement, seconds: 0.15)
 
                     if let caretQuartz = readExactCaretBounds(from: focusedElement) {
-                        return Anchor(rect: quartzToAppKit(caretQuartz), source: .exactCaret)
+                        return Anchor(rect: quartzToAppKit(caretQuartz, primaryHeight: primaryHeight), source: .exactCaret)
                     }
 
                     if let elemQuartz = readElementFrame(from: focusedElement),
                        elemQuartz.width >= 24, elemQuartz.height >= 12 {
-                        // Skip full-window containers in split-pane chat apps (e.g. WeChat) so step 2 aligns to the right chat pane
                         let isWholeSplitWindow = isCustomCanvasChat && elemQuartz.width > 640 && elemQuartz.height > 360
                         if !isWholeSplitWindow {
                             let adjustedQuartz: CGRect
@@ -91,7 +135,7 @@ public enum CaretLocator {
                             } else {
                                 adjustedQuartz = elemQuartz
                             }
-                            return Anchor(rect: quartzToAppKit(adjustedQuartz), source: .focusedInputBox)
+                            return Anchor(rect: quartzToAppKit(adjustedQuartz, primaryHeight: primaryHeight), source: .focusedInputBox)
                         }
                     }
                 }
@@ -102,6 +146,7 @@ public enum CaretLocator {
                    let winObj = windowValue,
                    CFGetTypeID(winObj) == AXUIElementGetTypeID() {
                     let windowElement = unsafeBitCast(winObj, to: AXUIElement.self)
+                    AXSafeHelper.configureTimeouts(for: windowElement, seconds: 0.15)
                     if let winQuartz = readElementFrame(from: windowElement),
                        winQuartz.width >= 100, winQuartz.height >= 100 {
                         let synthQuartz: CGRect
@@ -126,7 +171,7 @@ public enum CaretLocator {
                                 height: 36
                             )
                         }
-                        return Anchor(rect: quartzToAppKit(synthQuartz), source: .focusedWindow)
+                        return Anchor(rect: quartzToAppKit(synthQuartz, primaryHeight: primaryHeight), source: .focusedWindow)
                     }
                 }
             }
@@ -145,7 +190,6 @@ public enum CaretLocator {
 
         let gap: CGFloat = 10
 
-        // Horizontal alignment: left-aligned for narrow caret, centered for wide input box
         let idealX: CGFloat
         if anchor.source == .exactCaret {
             idealX = anchor.rect.minX - 16
@@ -153,7 +197,6 @@ public enum CaretLocator {
             idealX = anchor.rect.midX - size.width / 2
         }
 
-        // Vertical placement: prefer directly above the input box so we never cover what's inside it
         let aboveY = anchor.rect.maxY + gap
         let belowY = anchor.rect.minY - size.height - gap
 
@@ -185,8 +228,6 @@ public enum CaretLocator {
             return rect
         }
 
-        // Some apps (e.g. Chromium/Electron) return empty rect for a 0-length caret range,
-        // but return valid bounds for the immediately preceding 1-character range.
         var cfRange = CFRange(location: 0, length: 0)
         if AXValueGetValue(axRange, .cfRange, &cfRange), cfRange.length == 0, cfRange.location > 0 {
             var prevRange = CFRange(location: cfRange.location - 1, length: 1)
@@ -245,10 +286,12 @@ public enum CaretLocator {
         return CGRect(origin: origin, size: size)
     }
 
-    /// Convert Quartz global coordinates (top-left of primary display) to AppKit global coordinates (bottom-left of primary display).
-    private static func quartzToAppKit(_ quartz: CGRect) -> NSRect {
+    static func resolvePrimaryScreenHeight() -> CGFloat {
         let primaryScreen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first
-        let primaryHeight = primaryScreen?.frame.height ?? 900
+        return primaryScreen?.frame.height ?? 900
+    }
+
+    private static func quartzToAppKit(_ quartz: CGRect, primaryHeight: CGFloat) -> NSRect {
         let appKitY = primaryHeight - (quartz.origin.y + quartz.size.height)
         return NSRect(x: quartz.origin.x, y: appKitY, width: quartz.size.width, height: quartz.size.height)
     }
