@@ -87,4 +87,36 @@ struct DeepLClientTests {
             }
         }
     }
+
+    @Test("Selection direction inference maps English/Japanese/Korean to Chinese and Chinese to English")
+    func selectionDirectionInference() {
+        #expect(DeepLClient.inferDirection(for: "See you tomorrow evening!") == .toChinese)
+        #expect(DeepLClient.inferDirection(for: "明日の会議は何時ですか") == .toChinese)
+        #expect(DeepLClient.inferDirection(for: "안녕하세요") == .toChinese)
+        #expect(DeepLClient.inferDirection(for: "明天晚上一起吃饭吗") == .toEnglish)
+        #expect(DeepLClient.inferDirection(for: "我用 Mac 写代码") == .toEnglish)
+    }
+
+    @Test("Foreign -> Chinese request omits source_lang and targets ZH-HANS")
+    func buildToChineseRequest() throws {
+        let client = DeepLClient(http: MockHTTPClient())
+        let req = try client.buildURLRequest(text: "Good morning", direction: .toChinese, apiKey: "key:fx")
+        let body = try #require(req.httpBody)
+        let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["source_lang"] == nil)
+        #expect(json["target_lang"] as? String == "ZH-HANS")
+        #expect(json["text"] as? [String] == ["Good morning"])
+    }
+
+    @Test("Explicit source and target languages build matching DeepL codes")
+    func buildExplicitMultiLanguageRequest() throws {
+        let client = DeepLClient(http: MockHTTPClient())
+        let req = try client.buildURLRequest(text: "Hello", source: .en, target: .ja, apiKey: "key:fx")
+        let body = try #require(req.httpBody)
+        let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["source_lang"] as? String == "EN")
+        #expect(json["target_lang"] as? String == "JA")
+        #expect(DeepLLanguage.fromDeepLCode("JA") == .ja)
+        #expect(DeepLLanguage.fromDeepLCode("EN-US") == .en)
+    }
 }

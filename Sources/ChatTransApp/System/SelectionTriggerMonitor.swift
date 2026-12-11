@@ -1,0 +1,178 @@
+import ApplicationServices
+import Cocoa
+import TransCore
+
+/// Detects mouse drag-selection or double/triple-click selection on read-only text (including WeChat message history)
+/// and temporarily arms `Enter` to translate the selection without ever interfering with normal Enter in input boxes.
+@MainActor
+public final class SelectionTriggerMonitor {
+    public var onSelectionEnterArmedChanged: ((Bool) -> Void)?
+
+    private var isRunning = false
+    private var mouseDownMonitor: Any?
+    private var mouseUpMonitor: Any?
+    private var appSwitchObserver: NSObjectProtocol?
+    private var mouseDownPoint: NSPoint?
+    private var disarmWorkItem: DispatchWorkItem?
+
+    public init() {}
+
+    deinit {
+        if let m = mouseDownMonitor { NSEvent.removeMonitor(m) }
+        if let m = mouseUpMonitor { NSEvent.removeMonitor(m) }
+        if let o = appSwitchObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        disarmWorkItem?.cancel()
+    }
+
+    public func start() {
+        guard !isRunning else { return }
+        isRunning = true
+
+        mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.mouseDownPoint = NSEvent.mouseLocation
+                self.disarmNow()
+            }
+        }
+
+        mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] event in
+            let clickCount = event.clickCount
+            let upPoint = NSEvent.mouseLocation
+            Task { @MainActor [weak self] in
+                self?.handleMouseUp(at: upPoint, clickCount: clickCount)
+            }
+        }
+
+        appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.disarmNow()
+            }
+        }
+    }
+
+    public func stop() {
+        guard isRunning else { return }
+        isRunning = false
+        disarmNow()
+
+        if let m = mouseDownMonitor {
+            NSEvent.removeMonitor(m)
+            mouseDownMonitor = nil
+        }
+        if let m = mouseUpMonitor {
+            NSEvent.removeMonitor(m)
+            mouseUpMonitor = nil
+        }
+        if let o = appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(o)
+            appSwitchObserver = nil
+        }
+    }
+
+    public func disarmNow() {
+        disarmWorkItem?.cancel()
+        disarmWorkItem = nil
+        onSelectionEnterArmedChanged?(false)
+    }
+
+    private func handleMouseUp(at upPoint: NSPoint, clickCount: Int) {
+        guard isRunning else { return }
+        let downPoint = mouseDownPoint
+        mouseDownPoint = nil
+
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.bundleIdentifier != Bundle.main.bundleIdentifier else {
+            return
+        }
+
+        let dragDist: CGFloat
+        if let downPoint {
+            dragDist = hypot(upPoint.x - downPoint.x, upPoint.y - downPoint.y)
+        } else {
+            dragDist = 0
+        }
+
+        // Only consider genuine drag-selection (>= 8pt) or double/triple click word/line selection
+        guard dragDist >= 8.0 || clickCount >= 2 else {
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 55_000_000)
+            guard let self, self.isRunning else { return }
+            guard let currentFront = NSWorkspace.shared.frontmostApplication,
+                  currentFront.processIdentifier == front.processIdentifier else {
+                return
+            }
+
+            if self.shouldArmEnterForSelection(in: currentFront, mouseUpAppKitPoint: upPoint) {
+                self.armTemporarily()
+            }
+        }
+    }
+
+    /// Avoids hijacking bare Enter when the user is selecting text inside an editable chat composer or code editor.
+    private func shouldArmEnterForSelection(in app: NSRunningApplication, mouseUpAppKitPoint: NSPoint) -> Bool {
+        guard AccessibilityPermission.isTrusted else { return false }
+        let bundleID = app.bundleIdentifier ?? ""
+
+        // In split/custom chat apps like WeChat, only arm bare Enter when selecting in the upper message-history area
+        // (above the bottom ~155pt composer). Users can still press ⌥D anywhere including inside the composer!
+        if InputFocusMonitor.customCanvasChatBundleIDs.contains(bundleID) {
+            if let winAppKit = focusedWindowAppKitFrame(for: app) {
+                let composerTopY = winAppKit.minY + 155
+                return mouseUpAppKitPoint.y > composerTopY && winAppKit.contains(mouseUpAppKitPoint)
+            }
+            return true
+        }
+
+        // For standard native/Chrome/Electron apps: arm bare Enter only when NOT inside an editable text input
+        return !InputFocusMonitor.isStandardEditableFocused(in: app)
+    }
+
+    private func armTemporarily() {
+        disarmWorkItem?.cancel()
+        onSelectionEnterArmedChanged?(true)
+
+        let item = DispatchWorkItem { [weak self] in
+            self?.onSelectionEnterArmedChanged?(false)
+        }
+        disarmWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: item)
+    }
+
+    private func focusedWindowAppKitFrame(for app: NSRunningApplication) -> NSRect? {
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        var winVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winVal) == .success,
+              let winObj = winVal,
+              CFGetTypeID(winObj) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let win = unsafeBitCast(winObj, to: AXUIElement.self)
+        var posVal: CFTypeRef?
+        var sizeVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posVal) == .success,
+              AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeVal) == .success,
+              let pObj = posVal, let sObj = sizeVal,
+              CFGetTypeID(pObj) == AXValueGetTypeID(),
+              CFGetTypeID(sObj) == AXValueGetTypeID() else {
+            return nil
+        }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(unsafeBitCast(pObj, to: AXValue.self), .cgPoint, &origin),
+              AXValueGetValue(unsafeBitCast(sObj, to: AXValue.self), .cgSize, &size) else {
+            return nil
+        }
+        let primaryScreen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first
+        let primaryHeight = primaryScreen?.frame.height ?? 900
+        let appKitY = primaryHeight - (origin.y + size.height)
+        return NSRect(x: origin.x, y: appKitY, width: size.width, height: size.height)
+    }
+}

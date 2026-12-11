@@ -7,7 +7,9 @@ public final class StatusBarController: NSObject {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
 
+    private let openMainWindowItem = NSMenuItem(title: "打开翻译窗口", action: #selector(openMainWindowClicked), keyEquivalent: "")
     private let toggleModeItem = NSMenuItem(title: "翻译模式", action: #selector(toggleModeClicked), keyEquivalent: "")
+    private let toggleSelectionItem = NSMenuItem(title: "划词翻译", action: #selector(toggleSelectionClicked), keyEquivalent: "")
     private let insertOnlyItem = NSMenuItem(title: "仅填入聊天栏（等我手动发）", action: #selector(selectInsertOnly), keyEquivalent: "")
     private let insertAndSendItem = NSMenuItem(title: "填入并自动发送", action: #selector(selectInsertAndSend), keyEquivalent: "")
     private let permissionItem = NSMenuItem(title: "辅助功能权限", action: #selector(permissionClicked), keyEquivalent: "")
@@ -16,7 +18,9 @@ public final class StatusBarController: NSObject {
 
     private var configObserverID: UUID?
 
+    public var onOpenMainWindow: (() -> Void)?
     public var onToggleTranslationMode: (() -> Void)?
+    public var onToggleSelectionTranslate: (() -> Void)?
     public var onOpenSettings: (() -> Void)?
 
     public override init() {
@@ -41,11 +45,14 @@ public final class StatusBarController: NSObject {
     private func setupMenu() {
         menu.delegate = self
 
-        for item in [toggleModeItem, insertOnlyItem, insertAndSendItem, permissionItem, settingsItem, quitItem] {
+        for item in [openMainWindowItem, toggleModeItem, toggleSelectionItem, insertOnlyItem, insertAndSendItem, permissionItem, settingsItem, quitItem] {
             item.target = self
         }
 
+        menu.addItem(openMainWindowItem)
+        menu.addItem(.separator())
         menu.addItem(toggleModeItem)
+        menu.addItem(toggleSelectionItem)
         menu.addItem(.separator())
 
         let deliveryHeader = NSMenuItem(title: "确认上屏方式", action: nil, keyEquivalent: "")
@@ -81,9 +88,17 @@ public final class StatusBarController: NSObject {
         }
 
         toggleModeItem.title = enabled
-            ? "翻译模式：已开启（\(config.triggerHotkey.displayString) 关闭）"
-            : "翻译模式：已关闭（\(config.triggerHotkey.displayString) 开启）"
+            ? "打字暂存翻译：已开启（\(config.triggerHotkey.displayString) 关闭）"
+            : "打字暂存翻译：已关闭（\(config.triggerHotkey.displayString) 开启）"
         toggleModeItem.state = enabled ? .on : .off
+
+        let selTriggerDesc = config.enableEnterToTranslateSelection
+            ? "Enter / \(config.selectionHotkey.displayString)"
+            : config.selectionHotkey.displayString
+        toggleSelectionItem.title = config.isSelectionTranslateEnabled
+            ? "划词翻译：已开启（选中按 \(selTriggerDesc)）"
+            : "划词翻译：已关闭"
+        toggleSelectionItem.state = config.isSelectionTranslateEnabled ? .on : .off
 
         insertOnlyItem.state = (config.deliveryMode == .insertOnly) ? .on : .off
         insertAndSendItem.state = (config.deliveryMode == .insertAndSend) ? .on : .off
@@ -95,8 +110,16 @@ public final class StatusBarController: NSObject {
         }
     }
 
+    @objc private func openMainWindowClicked() {
+        onOpenMainWindow?()
+    }
+
     @objc private func toggleModeClicked() {
         onToggleTranslationMode?()
+    }
+
+    @objc private func toggleSelectionClicked() {
+        onToggleSelectionTranslate?()
     }
 
     @objc private func selectInsertOnly() {

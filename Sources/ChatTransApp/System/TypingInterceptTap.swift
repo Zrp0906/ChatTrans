@@ -22,6 +22,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _isArmed = false
+    private var _isSelectionEnterArmed = false
     private var _isHandingOff = false
     private var _bufferedKeys: [BufferedKey] = []
     private var _swallowedKeyCodes: Set<CGKeyCode> = []
@@ -32,6 +33,8 @@ public final class TypingInterceptTap: @unchecked Sendable {
 
     /// Invoked on MainActor on the very first typing keystroke to open & focus the staging bar.
     public var onTypingStarted: (@MainActor () -> Void)?
+    /// Invoked on MainActor when bare Return/Enter is pressed right after a read-only mouse text selection.
+    public var onSelectionEnterTriggered: (@MainActor () -> Void)?
 
     public init() {}
 
@@ -51,6 +54,13 @@ public final class TypingInterceptTap: @unchecked Sendable {
             _bufferedKeys.removeAll()
             _swallowedKeyCodes.removeAll()
         }
+        lock.unlock()
+    }
+
+    /// Arm or disarm bare Enter right after a read-only drag/double-click text selection.
+    public func setSelectionEnterArmed(_ armed: Bool) {
+        lock.lock()
+        _isSelectionEnterArmed = armed
         lock.unlock()
     }
 
@@ -99,6 +109,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
 
         lock.lock()
         _isArmed = false
+        _isSelectionEnterArmed = false
         _isHandingOff = false
         _bufferedKeys.removeAll()
         _swallowedKeyCodes.removeAll()
@@ -192,10 +203,39 @@ public final class TypingInterceptTap: @unchecked Sendable {
         // Never intercept Command / Control / Option shortcuts (e.g. ⌘C, ⌘V, ⌥Space, ⌃Space)
         let flags = event.flags
         if flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) {
+            // Any shortcut (e.g. Cmd+C) cancels pending post-selection Enter trigger
+            lock.lock()
+            _isSelectionEnterArmed = false
+            lock.unlock()
             return Unmanaged.passUnretained(event)
         }
 
-        // Only trigger on letter keys (a-z); Enter/Backspace/Space/Esc/Arrows pass cleanly to chat app when hidden
+        // Check bare Return/Enter right after read-only drag/double-click selection -> translate selected text!
+        let isReturnKey = (rawKeyCode == Int64(kVK_Return) || rawKeyCode == Int64(kVK_ANSI_KeypadEnter))
+        if isReturnKey && !flags.contains(.maskShift) {
+            lock.lock()
+            let shouldTriggerSelection = _isSelectionEnterArmed && !_isHandingOff
+            if shouldTriggerSelection {
+                _isSelectionEnterArmed = false
+                _swallowedKeyCodes.insert(keyCode)
+            }
+            lock.unlock()
+
+            if shouldTriggerSelection {
+                Task { @MainActor [weak self] in
+                    self?.onSelectionEnterTriggered?()
+                }
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Any other key clears pending selection-Enter trigger
+        lock.lock()
+        _isSelectionEnterArmed = false
+        lock.unlock()
+
+        // Only trigger staging bar on letter keys (a-z); Backspace/Space/Esc/Arrows pass cleanly when hidden
         guard Self.letterKeyCodes.contains(rawKeyCode) else {
             return Unmanaged.passUnretained(event)
         }

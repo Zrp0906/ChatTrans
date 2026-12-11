@@ -177,6 +177,16 @@ public final class InputFocusMonitor {
         return FocusedInputInfo(app: app, anchor: anchor, fingerprint: fingerprint)
     }
 
+    /// Returns true strictly when `app`'s focused element is an editable text input (without the custom-canvas fallback).
+    /// Used by `SelectionTriggerMonitor` so bare Enter translates read-only selections without hijacking editable inputs.
+    public static func isStandardEditableFocused(in app: NSRunningApplication) -> Bool {
+        guard AccessibilityPermission.isTrusted else { return false }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        guard let element = readFocusedElement(from: axApp) else { return false }
+        return isEditableTextInputOrAncestor(element)
+    }
+
     // MARK: - Accessibility Element Inspection
 
     private static func readFocusedElement(from axApp: AXUIElement) -> AXUIElement? {

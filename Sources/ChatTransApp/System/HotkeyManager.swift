@@ -2,33 +2,38 @@ import Carbon
 import Cocoa
 import TransCore
 
-/// Registers a single system-wide Carbon hotkey to summon the staging panel from any app.
+/// Named global hotkey slots managed by Carbon `RegisterEventHotKey`.
+public enum HotkeySlot: UInt32, CaseIterable {
+    case toggleTranslationMode = 1
+    case selectionTranslate = 2
+}
+
+/// Registers multiple system-wide Carbon hotkeys cleanly without needing Input Monitoring permission.
 public final class HotkeyManager {
     public static let shared = HotkeyManager()
 
-    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyRefs: [HotkeySlot: EventHotKeyRef] = [:]
+    private var handlers: [HotkeySlot: () -> Void] = [:]
     private var eventHandlerRef: EventHandlerRef?
-    private var onTrigger: (() -> Void)?
 
     // Four-char signature "CTRS"
     private let hotKeySignature: OSType = 0x43545253
-    private let hotKeyID: UInt32 = 1
 
     private init() {
         installHandlerIfNeeded()
     }
 
     deinit {
-        unregister()
+        unregisterAll()
         if let handler = eventHandlerRef {
             RemoveEventHandler(handler)
         }
     }
 
     @discardableResult
-    public func register(_ spec: HotkeySpec, handler: @escaping () -> Void) -> Bool {
-        self.onTrigger = handler
-        unregister()
+    public func register(_ spec: HotkeySpec, for slot: HotkeySlot, handler: @escaping () -> Void) -> Bool {
+        handlers[slot] = handler
+        unregister(slot)
 
         var carbonMods: UInt32 = 0
         if (spec.modifiers & HotkeySpec.cmdMask) != 0 { carbonMods |= UInt32(cmdKey) }
@@ -36,7 +41,7 @@ public final class HotkeyManager {
         if (spec.modifiers & HotkeySpec.optionMask) != 0 { carbonMods |= UInt32(optionKey) }
         if (spec.modifiers & HotkeySpec.controlMask) != 0 { carbonMods |= UInt32(controlKey) }
 
-        let id = EventHotKeyID(signature: hotKeySignature, id: hotKeyID)
+        let id = EventHotKeyID(signature: hotKeySignature, id: slot.rawValue)
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(
             spec.keyCode,
@@ -48,16 +53,29 @@ public final class HotkeyManager {
         )
 
         if status == noErr, let ref {
-            self.hotKeyRef = ref
+            hotKeyRefs[slot] = ref
             return true
         }
         return false
     }
 
-    public func unregister() {
-        if let ref = hotKeyRef {
+    public func unregister(_ slot: HotkeySlot) {
+        if let ref = hotKeyRefs.removeValue(forKey: slot) {
             UnregisterEventHotKey(ref)
-            hotKeyRef = nil
+        }
+    }
+
+    public func unregisterAll() {
+        for slot in Array(hotKeyRefs.keys) {
+            unregister(slot)
+        }
+    }
+
+    private func dispatch(id: UInt32) {
+        guard let slot = HotkeySlot(rawValue: id),
+              let handler = handlers[slot] else { return }
+        DispatchQueue.main.async {
+            handler()
         }
     }
 
@@ -82,10 +100,8 @@ public final class HotkeyManager {
                 &hkID
             )
             guard err == noErr else { return err }
-            if hkID.signature == HotkeyManager.shared.hotKeySignature && hkID.id == HotkeyManager.shared.hotKeyID {
-                DispatchQueue.main.async {
-                    HotkeyManager.shared.onTrigger?()
-                }
+            if hkID.signature == HotkeyManager.shared.hotKeySignature {
+                HotkeyManager.shared.dispatch(id: hkID.id)
                 return noErr
             }
             return OSStatus(eventNotHandledErr)

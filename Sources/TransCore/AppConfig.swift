@@ -88,6 +88,8 @@ public struct HotkeySpec: Codable, Equatable, Sendable {
 
     /// Default global trigger: Option + Space (⌥Space).
     public static let defaultTrigger = HotkeySpec(keyCode: 49, modifiers: optionMask)
+    /// Default selection-translate hotkey: Option + D (⌥D).
+    public static let defaultSelectionHotkey = HotkeySpec(keyCode: 2, modifiers: optionMask)
 
     public init(keyCode: UInt32, modifiers: UInt32) {
         self.keyCode = keyCode
@@ -162,8 +164,14 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var deliveryMode: DeliveryMode
     public var autoSendKey: AutoSendKey
     public var enablePhraseCache: Bool
-    /// Master toggle: when ON, staging bar automatically follows focused text inputs; when OFF, normal IME only.
+    /// Master toggle: when ON, staging bar automatically pops up when typing; when OFF, normal IME only.
     public var isTranslationModeEnabled: Bool
+    /// Independent toggle for highlight/selection translation.
+    public var isSelectionTranslateEnabled: Bool
+    /// Global shortcut to translate currently selected text anywhere (default: ⌥D).
+    public var selectionHotkey: HotkeySpec
+    /// When true, pressing Enter right after drag/double-click selecting read-only text translates it immediately.
+    public var enableEnterToTranslateSelection: Bool
 
     public init(
         deeplAPIKey: String = "",
@@ -173,7 +181,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deliveryMode: DeliveryMode = .insertOnly,
         autoSendKey: AutoSendKey = .enter,
         enablePhraseCache: Bool = true,
-        isTranslationModeEnabled: Bool = true
+        isTranslationModeEnabled: Bool = true,
+        isSelectionTranslateEnabled: Bool = true,
+        selectionHotkey: HotkeySpec = .defaultSelectionHotkey,
+        enableEnterToTranslateSelection: Bool = true
     ) {
         self.deeplAPIKey = deeplAPIKey
         self.forceProEndpoint = forceProEndpoint
@@ -183,9 +194,12 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.autoSendKey = autoSendKey
         self.enablePhraseCache = enablePhraseCache
         self.isTranslationModeEnabled = isTranslationModeEnabled
+        self.isSelectionTranslateEnabled = isSelectionTranslateEnabled
+        self.selectionHotkey = selectionHotkey
+        self.enableEnterToTranslateSelection = enableEnterToTranslateSelection
     }
 
-    // Backwards-compatible decoding for existing V1 config.json files without `isTranslationModeEnabled`
+    // Backwards-compatible decoding for existing V1 config.json files
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.deeplAPIKey = try c.decodeIfPresent(String.self, forKey: .deeplAPIKey) ?? ""
@@ -196,6 +210,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.autoSendKey = try c.decodeIfPresent(AutoSendKey.self, forKey: .autoSendKey) ?? .enter
         self.enablePhraseCache = try c.decodeIfPresent(Bool.self, forKey: .enablePhraseCache) ?? true
         self.isTranslationModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .isTranslationModeEnabled) ?? true
+        self.isSelectionTranslateEnabled = try c.decodeIfPresent(Bool.self, forKey: .isSelectionTranslateEnabled) ?? true
+        self.selectionHotkey = try c.decodeIfPresent(HotkeySpec.self, forKey: .selectionHotkey) ?? .defaultSelectionHotkey
+        self.enableEnterToTranslateSelection = try c.decodeIfPresent(Bool.self, forKey: .enableEnterToTranslateSelection) ?? true
     }
 
     public var trimmedAPIKey: String {

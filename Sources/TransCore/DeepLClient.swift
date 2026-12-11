@@ -1,5 +1,149 @@
 import Foundation
 
+/// Languages supported by DeepL API v2 for selectable source & target translation.
+public enum DeepLLanguage: String, CaseIterable, Codable, Identifiable, Sendable, Hashable {
+    case auto = "auto"
+    case zhHans = "zh-Hans"
+    case zhHant = "zh-Hant"
+    case en = "en"
+    case ja = "ja"
+    case ko = "ko"
+    case fr = "fr"
+    case de = "de"
+    case es = "es"
+    case ru = "ru"
+    case pt = "pt"
+    case it = "it"
+
+    public var id: String { rawValue }
+
+    /// Concrete target languages (excluding `.auto`).
+    public static var targetLanguages: [DeepLLanguage] {
+        allCases.filter { $0 != .auto }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动检测"
+        case .zhHans: return "简体中文"
+        case .zhHant: return "繁體中文"
+        case .en: return "英语"
+        case .ja: return "日语"
+        case .ko: return "韩语"
+        case .fr: return "法语"
+        case .de: return "德语"
+        case .es: return "西班牙语"
+        case .ru: return "俄语"
+        case .pt: return "葡萄牙语"
+        case .it: return "意大利语"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .auto: return "自动"
+        case .zhHans: return "中"
+        case .zhHant: return "繁"
+        case .en: return "EN"
+        case .ja: return "JA"
+        case .ko: return "KO"
+        case .fr: return "FR"
+        case .de: return "DE"
+        case .es: return "ES"
+        case .ru: return "RU"
+        case .pt: return "PT"
+        case .it: return "IT"
+        }
+    }
+
+    public var deeplSourceCode: String? {
+        switch self {
+        case .auto: return nil
+        case .zhHans, .zhHant: return "ZH"
+        case .en: return "EN"
+        case .ja: return "JA"
+        case .ko: return "KO"
+        case .fr: return "FR"
+        case .de: return "DE"
+        case .es: return "ES"
+        case .ru: return "RU"
+        case .pt: return "PT"
+        case .it: return "IT"
+        }
+    }
+
+    public var deeplTargetCode: String {
+        switch self {
+        case .auto, .zhHans: return "ZH-HANS"
+        case .zhHant: return "ZH-HANT"
+        case .en: return "EN-US"
+        case .ja: return "JA"
+        case .ko: return "KO"
+        case .fr: return "FR"
+        case .de: return "DE"
+        case .es: return "ES"
+        case .ru: return "RU"
+        case .pt: return "PT-BR"
+        case .it: return "IT"
+        }
+    }
+
+    public static func fromDeepLCode(_ raw: String?) -> DeepLLanguage? {
+        guard let raw else { return nil }
+        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        switch norm {
+        case "ZH", "ZH-HANS": return .zhHans
+        case "ZH-HANT": return .zhHant
+        case "EN", "EN-US", "EN-GB": return .en
+        case "JA": return .ja
+        case "KO": return .ko
+        case "FR": return .fr
+        case "DE": return .de
+        case "ES": return .es
+        case "RU": return .ru
+        case "PT", "PT-BR", "PT-PT": return .pt
+        case "IT": return .it
+        default: return nil
+        }
+    }
+}
+
+public enum TranslationDirection: String, Codable, Equatable, Sendable {
+    /// Chinese -> English (EN-US)
+    case toEnglish = "en"
+    /// Auto-detected foreign language -> Simplified Chinese (ZH-HANS)
+    case toChinese = "zh"
+
+    public var sourceLanguage: DeepLLanguage {
+        switch self {
+        case .toEnglish: return .zhHans
+        case .toChinese: return .auto
+        }
+    }
+
+    public var targetLanguage: DeepLLanguage {
+        switch self {
+        case .toEnglish: return .en
+        case .toChinese: return .zhHans
+        }
+    }
+
+    public var deeplSourceLang: String? {
+        sourceLanguage.deeplSourceCode
+    }
+
+    public var deeplTargetLang: String {
+        targetLanguage.deeplTargetCode
+    }
+
+    public var targetBadge: String {
+        switch self {
+        case .toEnglish: return "EN"
+        case .toChinese: return "中文"
+        }
+    }
+}
+
 public enum DeepLError: LocalizedError, Equatable, Sendable {
     case missingAPIKey
     case unauthorized
@@ -32,19 +176,37 @@ public enum DeepLError: LocalizedError, Equatable, Sendable {
 public struct TranslationOutput: Equatable, Sendable {
     public let sourceText: String
     public let translatedText: String
+    public let detectedSourceLanguage: String?
+    public let sourceLanguage: DeepLLanguage
+    public let targetLanguage: DeepLLanguage
     public let fromCache: Bool
     public let latencyMs: Int
 
     public init(
         sourceText: String,
         translatedText: String,
+        detectedSourceLanguage: String? = nil,
+        sourceLanguage: DeepLLanguage = .zhHans,
+        targetLanguage: DeepLLanguage = .en,
         fromCache: Bool = false,
         latencyMs: Int = 0
     ) {
         self.sourceText = sourceText
         self.translatedText = translatedText
+        self.detectedSourceLanguage = detectedSourceLanguage
+        self.sourceLanguage = sourceLanguage
+        self.targetLanguage = targetLanguage
         self.fromCache = fromCache
         self.latencyMs = latencyMs
+    }
+
+    public var detectedLanguage: DeepLLanguage? {
+        DeepLLanguage.fromDeepLCode(detectedSourceLanguage)
+    }
+
+    public var directionBadgeText: String {
+        let srcName = detectedLanguage?.shortName ?? sourceLanguage.shortName
+        return "\(srcName) → \(targetLanguage.shortName)"
     }
 }
 
@@ -76,7 +238,7 @@ public final class URLSessionHTTPClient: HTTPClient, @unchecked Sendable {
     }
 }
 
-/// DeepL API v2 client for Chinese (ZH) -> English (EN-US).
+/// DeepL API v2 client supporting ZH -> EN-US (staging bar) and full selectable source/target languages (popup).
 public struct DeepLClient: Sendable {
     public static let freeEndpoint = URL(string: "https://api-free.deepl.com/v2/translate")!
     public static let proEndpoint = URL(string: "https://api.deepl.com/v2/translate")!
@@ -94,7 +256,41 @@ public struct DeepLClient: Sendable {
         return apiKey.hasSuffix(":fx") ? freeEndpoint : proEndpoint
     }
 
-    public func buildURLRequest(text: String, apiKey: String, forcePro: Bool = false) throws -> URLRequest {
+    /// Infer default translation direction for highlighted/selected text:
+    /// predominantly Chinese -> English; otherwise (English/Japanese/Korean/etc.) -> Simplified Chinese.
+    public static func inferDirection(for text: String) -> TranslationDirection {
+        var cjkCount = 0
+        var kanaOrHangulCount = 0
+        var latinCount = 0
+
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) ||
+               (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) {
+                kanaOrHangulCount += 1
+            } else if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) {
+                cjkCount += 1
+            } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
+                latinCount += 1
+            }
+        }
+
+        if kanaOrHangulCount > 0 {
+            return .toChinese
+        }
+        if cjkCount > 0 && cjkCount * 2 >= latinCount {
+            return .toEnglish
+        }
+        return .toChinese
+    }
+
+    public func buildURLRequest(
+        text: String,
+        source: DeepLLanguage,
+        target: DeepLLanguage,
+        apiKey: String,
+        forcePro: Bool = false
+    ) throws -> URLRequest {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
             throw DeepLError.missingAPIKey
@@ -104,14 +300,14 @@ public struct DeepLClient: Sendable {
 
         struct RequestPayload: Encodable {
             let text: [String]
-            let source_lang: String
+            let source_lang: String?
             let target_lang: String
         }
 
         let payload = RequestPayload(
             text: [text],
-            source_lang: "ZH",
-            target_lang: "EN-US"
+            source_lang: source.deeplSourceCode,
+            target_lang: target.deeplTargetCode
         )
 
         var req = URLRequest(url: url)
@@ -122,13 +318,30 @@ public struct DeepLClient: Sendable {
         return req
     }
 
-    public func translateZhToEn(
+    public func buildURLRequest(
         text: String,
+        direction: TranslationDirection = .toEnglish,
+        apiKey: String,
+        forcePro: Bool = false
+    ) throws -> URLRequest {
+        try buildURLRequest(
+            text: text,
+            source: direction.sourceLanguage,
+            target: direction.targetLanguage,
+            apiKey: apiKey,
+            forcePro: forcePro
+        )
+    }
+
+    public func translate(
+        text: String,
+        source: DeepLLanguage,
+        target: DeepLLanguage,
         apiKey: String,
         forcePro: Bool = false
     ) async throws -> TranslationOutput {
         let start = CFAbsoluteTimeGetCurrent()
-        let request = try buildURLRequest(text: text, apiKey: apiKey, forcePro: forcePro)
+        let request = try buildURLRequest(text: text, source: source, target: target, apiKey: apiKey, forcePro: forcePro)
         let (data, response) = try await http.data(for: request)
 
         if let httpResp = response as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
@@ -172,8 +385,34 @@ public struct DeepLClient: Sendable {
         return TranslationOutput(
             sourceText: text,
             translatedText: first.text,
+            detectedSourceLanguage: first.detected_source_language,
+            sourceLanguage: source,
+            targetLanguage: target,
             fromCache: false,
             latencyMs: elapsedMs
         )
+    }
+
+    public func translate(
+        text: String,
+        direction: TranslationDirection,
+        apiKey: String,
+        forcePro: Bool = false
+    ) async throws -> TranslationOutput {
+        try await translate(
+            text: text,
+            source: direction.sourceLanguage,
+            target: direction.targetLanguage,
+            apiKey: apiKey,
+            forcePro: forcePro
+        )
+    }
+
+    public func translateZhToEn(
+        text: String,
+        apiKey: String,
+        forcePro: Bool = false
+    ) async throws -> TranslationOutput {
+        try await translate(text: text, source: .zhHans, target: .en, apiKey: apiKey, forcePro: forcePro)
     }
 }

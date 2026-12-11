@@ -4,13 +4,19 @@ import TransCore
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
+    private var mainWindowController: MainTranslatorWindowController?
     private var stagingController: StagingPanelController?
+    private var selectionPopupController: SelectionPopupController?
     private var settingsController: SettingsWindowController?
     private var focusMonitor: InputFocusMonitor?
+    private var selectionTriggerMonitor: SelectionTriggerMonitor?
     private var typingTap: TypingInterceptTap?
     private var modeToast: ModeToastController?
     private var configObserverID: UUID?
-    private var lastObservedModeEnabled: Bool = false
+
+    private var lastObservedTranslationMode: Bool = false
+    private var lastObservedSelectionEnabled: Bool = false
+    private var lastObservedSelectionEnter: Bool = false
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -22,38 +28,62 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let staging = StagingPanelController()
         self.stagingController = staging
 
+        let selectionPopup = SelectionPopupController()
+        self.selectionPopupController = selectionPopup
+
         let tap = TypingInterceptTap()
         self.typingTap = tap
 
         let monitor = InputFocusMonitor()
         self.focusMonitor = monitor
 
-        let settings = SettingsWindowController { [weak self] newHotkey in
-            self?.registerTriggerHotkey(newHotkey) ?? false
-        }
+        let selMonitor = SelectionTriggerMonitor()
+        self.selectionTriggerMonitor = selMonitor
+
+        let settings = SettingsWindowController(
+            onTriggerHotkeyChanged: { [weak self] newHotkey in
+                self?.registerTriggerHotkey(newHotkey) ?? false
+            },
+            onSelectionHotkeyChanged: { [weak self] newHotkey in
+                self?.registerSelectionHotkey(newHotkey) ?? false
+            }
+        )
         self.settingsController = settings
+
+        let mainWindow = MainTranslatorWindowController()
+        mainWindow.onToggleTranslationMode = { [weak self] in
+            self?.toggleTranslationMode()
+        }
+        mainWindow.onToggleSelectionTranslate = { [weak self] in
+            self?.toggleSelectionTranslate()
+        }
+        mainWindow.onOpenSettings = { [weak settings] in
+            settings?.show()
+        }
+        self.mainWindowController = mainWindow
 
         // Quietly arm/disarm typing interception based on whether an external editable text box has focus
         monitor.onInputFocusChanged = { [weak self] info in
             guard let self else { return }
-            let enabled = ConfigStore.shared.config.isTranslationModeEnabled
-            guard enabled else {
+            let cfg = ConfigStore.shared.config
+            guard cfg.isTranslationModeEnabled else {
                 self.typingTap?.setArmed(false)
                 return
             }
 
-            // Lazily start CGEventTap as soon as Accessibility permission is available
             if self.typingTap?.isRunning == false && AccessibilityPermission.isTrusted {
                 _ = self.typingTap?.start()
             }
 
             let stagingVisible = self.stagingController?.isVisible == true
+            let selectionVisible = self.selectionPopupController?.isVisible == true
             let settingsKey = self.settingsController?.isKeyWindow == true
-            let shouldArm = (info != nil) && !stagingVisible && !settingsKey
+            let mainKey = self.mainWindowController?.isKeyWindow == true
+            let shouldArm = (info != nil) && !stagingVisible && !selectionVisible && !settingsKey && !mainKey
             self.typingTap?.setArmed(shouldArm)
         }
 
-        // First letter typed in a focused chat box -> pop up staging bar right above the caret/input box!
+        // First letter typed in a focused chat box -> pop up staging bar right above the caret/input box
         tap.onTypingStarted = { [weak self] in
             guard let self else { return }
             guard ConfigStore.shared.config.isTranslationModeEnabled,
@@ -64,19 +94,39 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
             let targetApp = self.focusMonitor?.currentInput?.app ?? NSWorkspace.shared.frontmostApplication
             let anchor = CaretLocator.locateActiveInput(frontmostApp: targetApp)
+            self.selectionPopupController?.dismiss(restorePreviousApp: false)
             self.stagingController?.presentForTyping(targetApp: targetApp, anchor: anchor)
         }
 
-        // Once StagingTextView is key & ready, replay buffered initial letter(s) into the user's Chinese IME
+        // Bare Enter pressed right after drag/double-click selecting read-only text -> translate selection!
+        tap.onSelectionEnterTriggered = { [weak self] in
+            self?.triggerSelectionTranslation()
+        }
+
+        selMonitor.onSelectionEnterArmedChanged = { [weak self] armed in
+            guard let self else { return }
+            let cfg = ConfigStore.shared.config
+            let allow = armed &&
+                cfg.isSelectionTranslateEnabled &&
+                cfg.enableEnterToTranslateSelection &&
+                self.stagingController?.isVisible != true &&
+                self.settingsController?.isKeyWindow != true
+            if allow && self.typingTap?.isRunning == false && AccessibilityPermission.isTrusted {
+                _ = self.typingTap?.start()
+            }
+            self.typingTap?.setSelectionEnterArmed(allow)
+        }
+
+        // Replay buffered initial letter(s) into StagingTextView's native Chinese IME
         staging.onReadyForKeyReplay = { [weak tap] in
             tap?.flushAndReplayBufferedKeys()
         }
 
-        // Re-evaluate tap arming whenever staging bar opens or hides
         staging.onVisibilityChanged = { [weak self] isVisible in
             guard let self else { return }
             if isVisible {
                 self.typingTap?.setArmed(false)
+                self.typingTap?.setSelectionEnterArmed(false)
             } else {
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 80_000_000)
@@ -96,9 +146,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.setTranslationMode(enabled: false, showToast: true)
         }
 
+        selectionPopup.onOpenSettings = { [weak settings] in
+            settings?.show()
+        }
+
         let statusBar = StatusBarController()
+        statusBar.onOpenMainWindow = { [weak mainWindow] in
+            mainWindow?.show()
+        }
         statusBar.onToggleTranslationMode = { [weak self] in
             self?.toggleTranslationMode()
+        }
+        statusBar.onToggleSelectionTranslate = { [weak self] in
+            self?.toggleSelectionTranslate()
         }
         statusBar.onOpenSettings = { [weak settings] in
             settings?.show()
@@ -106,29 +166,46 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         self.statusBarController = statusBar
 
         let cfg = ConfigStore.shared.config
-        lastObservedModeEnabled = cfg.isTranslationModeEnabled
+        lastObservedTranslationMode = cfg.isTranslationModeEnabled
+        lastObservedSelectionEnabled = cfg.isSelectionTranslateEnabled
+        lastObservedSelectionEnter = cfg.enableEnterToTranslateSelection
 
         configObserverID = ConfigStore.shared.addObserver { [weak self] updated in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if updated.isTranslationModeEnabled != self.lastObservedModeEnabled {
-                    self.lastObservedModeEnabled = updated.isTranslationModeEnabled
-                    self.applyTranslationModeState(enabled: updated.isTranslationModeEnabled, showToast: false)
+                let changed = updated.isTranslationModeEnabled != self.lastObservedTranslationMode ||
+                              updated.isSelectionTranslateEnabled != self.lastObservedSelectionEnabled ||
+                              updated.enableEnterToTranslateSelection != self.lastObservedSelectionEnter
+                if changed {
+                    self.lastObservedTranslationMode = updated.isTranslationModeEnabled
+                    self.lastObservedSelectionEnabled = updated.isSelectionTranslateEnabled
+                    self.lastObservedSelectionEnter = updated.enableEnterToTranslateSelection
+                    self.syncMonitorsWithConfig(updated)
                 }
             }
         }
 
+        // Register both global hotkeys
         if !registerTriggerHotkey(cfg.triggerHotkey) {
             _ = registerTriggerHotkey(.defaultTrigger)
         }
-
-        applyTranslationModeState(enabled: cfg.isTranslationModeEnabled, showToast: false)
-
-        if !cfg.hasAPIKey {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                settings.show()
-            }
+        if !registerSelectionHotkey(cfg.selectionHotkey) {
+            _ = registerSelectionHotkey(.defaultSelectionHotkey)
         }
+
+        syncMonitorsWithConfig(cfg)
+
+        // Show main translator window on launch so users immediately have a full manual translation window
+        mainWindow.show()
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        mainWindowController?.show()
+        return true
+    }
+
+    @objc private func openPreferencesFromMenu() {
+        settingsController?.show()
     }
 
     private func toggleTranslationMode() {
@@ -137,33 +214,87 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setTranslationMode(enabled: Bool, showToast: Bool) {
-        lastObservedModeEnabled = enabled
+        lastObservedTranslationMode = enabled
         ConfigStore.shared.update { $0.isTranslationModeEnabled = enabled }
-        applyTranslationModeState(enabled: enabled, showToast: showToast)
+        syncMonitorsWithConfig(ConfigStore.shared.config)
+        if !enabled {
+            stagingController?.dismiss(restorePreviousApp: true)
+        }
+        if showToast {
+            modeToast?.show(enabled: enabled)
+        }
     }
 
-    private func applyTranslationModeState(enabled: Bool, showToast: Bool) {
-        if enabled {
+    private func toggleSelectionTranslate() {
+        let next = !ConfigStore.shared.config.isSelectionTranslateEnabled
+        lastObservedSelectionEnabled = next
+        ConfigStore.shared.update { $0.isSelectionTranslateEnabled = next }
+        syncMonitorsWithConfig(ConfigStore.shared.config)
+        if !next {
+            selectionPopupController?.dismiss(restorePreviousApp: false)
+        }
+    }
+
+    private func syncMonitorsWithConfig(_ cfg: AppConfig) {
+        let needsTypingTap = cfg.isTranslationModeEnabled ||
+            (cfg.isSelectionTranslateEnabled && cfg.enableEnterToTranslateSelection)
+
+        if needsTypingTap {
             _ = typingTap?.start()
-            focusMonitor?.start()
-            if showToast {
-                modeToast?.show(enabled: true)
-            }
         } else {
             typingTap?.stop()
+        }
+
+        if cfg.isTranslationModeEnabled {
+            focusMonitor?.start()
+        } else {
             focusMonitor?.stop()
-            stagingController?.dismiss(restorePreviousApp: true)
-            if showToast {
-                modeToast?.show(enabled: false)
+            typingTap?.setArmed(false)
+        }
+
+        if cfg.isSelectionTranslateEnabled && cfg.enableEnterToTranslateSelection {
+            selectionTriggerMonitor?.start()
+        } else {
+            selectionTriggerMonitor?.stop()
+            typingTap?.setSelectionEnterArmed(false)
+        }
+    }
+
+    private func triggerSelectionTranslation() {
+        let cfg = ConfigStore.shared.config
+        guard cfg.isSelectionTranslateEnabled else { return }
+
+        selectionTriggerMonitor?.disarmNow()
+        let sourceApp = NSWorkspace.shared.frontmostApplication
+        let mouseLocation = NSEvent.mouseLocation
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let text = await SelectionReader.readSelectedText(), !text.isEmpty else {
+                return
             }
+            self.selectionPopupController?.showAndTranslate(
+                text: text,
+                near: mouseLocation,
+                sourceApp: sourceApp
+            )
         }
     }
 
     @discardableResult
     private func registerTriggerHotkey(_ spec: HotkeySpec) -> Bool {
-        HotkeyManager.shared.register(spec) { [weak self] in
+        HotkeyManager.shared.register(spec, for: .toggleTranslationMode) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.toggleTranslationMode()
+            }
+        }
+    }
+
+    @discardableResult
+    private func registerSelectionHotkey(_ spec: HotkeySpec) -> Bool {
+        HotkeyManager.shared.register(spec, for: .selectionTranslate) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.triggerSelectionTranslation()
             }
         }
     }
@@ -173,6 +304,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
+        let prefItem = NSMenuItem(title: "偏好设置...", action: #selector(openPreferencesFromMenu), keyEquivalent: ",")
+        prefItem.target = self
+        appMenu.addItem(prefItem)
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 ChatTrans", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)

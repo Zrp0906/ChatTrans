@@ -3,14 +3,20 @@ import Cocoa
 import SwiftUI
 import TransCore
 
-/// Minimal, clean V1 Preferences Window (DeepL API Key + Hotkey Recorder + Confirm Key + Delivery Mode + Accessibility).
+/// Minimal, clean Preferences Window (DeepL Key + Typing Staging Bar + Selection Translate + Accessibility).
 @MainActor
 public final class SettingsWindowController: NSObject {
     private var window: NSWindow?
     private let viewModel: SettingsViewModel
 
-    public init(onHotkeyChanged: @escaping (HotkeySpec) -> Bool) {
-        self.viewModel = SettingsViewModel(onHotkeyChanged: onHotkeyChanged)
+    public init(
+        onTriggerHotkeyChanged: @escaping (HotkeySpec) -> Bool,
+        onSelectionHotkeyChanged: @escaping (HotkeySpec) -> Bool
+    ) {
+        self.viewModel = SettingsViewModel(
+            onTriggerHotkeyChanged: onTriggerHotkeyChanged,
+            onSelectionHotkeyChanged: onSelectionHotkeyChanged
+        )
         super.init()
     }
 
@@ -25,7 +31,7 @@ public final class SettingsWindowController: NSObject {
             let win = NSWindow(contentViewController: hosting)
             win.title = "ChatTrans 偏好设置"
             win.styleMask = [.titled, .closable, .miniaturizable]
-            win.setContentSize(NSSize(width: 500, height: 550))
+            win.setContentSize(NSSize(width: 520, height: 640))
             win.center()
             win.isReleasedWhenClosed = false
             self.window = win
@@ -38,6 +44,11 @@ public final class SettingsWindowController: NSObject {
 
 @MainActor
 final class SettingsViewModel: ObservableObject {
+    enum RecordingTarget {
+        case triggerMode
+        case selectionTranslate
+    }
+
     @Published var deeplAPIKey: String = ""
     @Published var forceProEndpoint: Bool = false
     @Published var triggerHotkey: HotkeySpec = .defaultTrigger
@@ -47,22 +58,31 @@ final class SettingsViewModel: ObservableObject {
     @Published var enablePhraseCache: Bool = true
     @Published var isTranslationModeEnabled: Bool = true
 
+    @Published var isSelectionTranslateEnabled: Bool = true
+    @Published var selectionHotkey: HotkeySpec = .defaultSelectionHotkey
+    @Published var enableEnterToTranslateSelection: Bool = true
+
     @Published var showAPIKey: Bool = false
     @Published var isTestingConnection: Bool = false
     @Published var testStatusMessage: String = ""
     @Published var testStatusIsSuccess: Bool = false
 
-    @Published var isRecordingHotkey: Bool = false
+    @Published var recordingTarget: RecordingTarget?
     @Published var hotkeyError: String = ""
     @Published var isAccessibilityTrusted: Bool = false
     @Published var cacheClearedNotice: Bool = false
 
-    private let onHotkeyChanged: (HotkeySpec) -> Bool
+    private let onTriggerHotkeyChanged: (HotkeySpec) -> Bool
+    private let onSelectionHotkeyChanged: (HotkeySpec) -> Bool
     private var keyMonitor: Any?
     private var axTimer: Timer?
 
-    init(onHotkeyChanged: @escaping (HotkeySpec) -> Bool) {
-        self.onHotkeyChanged = onHotkeyChanged
+    init(
+        onTriggerHotkeyChanged: @escaping (HotkeySpec) -> Bool,
+        onSelectionHotkeyChanged: @escaping (HotkeySpec) -> Bool
+    ) {
+        self.onTriggerHotkeyChanged = onTriggerHotkeyChanged
+        self.onSelectionHotkeyChanged = onSelectionHotkeyChanged
         reloadFromStore()
         startAccessibilityPolling()
     }
@@ -84,6 +104,9 @@ final class SettingsViewModel: ObservableObject {
         autoSendKey = cfg.autoSendKey
         enablePhraseCache = cfg.enablePhraseCache
         isTranslationModeEnabled = cfg.isTranslationModeEnabled
+        isSelectionTranslateEnabled = cfg.isSelectionTranslateEnabled
+        selectionHotkey = cfg.selectionHotkey
+        enableEnterToTranslateSelection = cfg.enableEnterToTranslateSelection
         isAccessibilityTrusted = AccessibilityPermission.isTrusted
     }
 
@@ -97,6 +120,9 @@ final class SettingsViewModel: ObservableObject {
             cfg.autoSendKey = autoSendKey
             cfg.enablePhraseCache = enablePhraseCache
             cfg.isTranslationModeEnabled = isTranslationModeEnabled
+            cfg.isSelectionTranslateEnabled = isSelectionTranslateEnabled
+            cfg.selectionHotkey = selectionHotkey
+            cfg.enableEnterToTranslateSelection = enableEnterToTranslateSelection
         }
     }
 
@@ -141,32 +167,37 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    func toggleHotkeyRecording() {
-        if isRecordingHotkey {
+    func toggleRecording(_ target: RecordingTarget) {
+        if recordingTarget == target {
             stopHotkeyRecording()
         } else {
-            startHotkeyRecording()
+            startHotkeyRecording(for: target)
         }
     }
 
-    func resetDefaultHotkey() {
+    func resetDefaultTriggerHotkey() {
         stopHotkeyRecording()
-        applyHotkey(.defaultTrigger)
+        applyHotkey(.defaultTrigger, for: .triggerMode)
     }
 
-    private func startHotkeyRecording() {
-        isRecordingHotkey = true
+    func resetDefaultSelectionHotkey() {
+        stopHotkeyRecording()
+        applyHotkey(.defaultSelectionHotkey, for: .selectionTranslate)
+    }
+
+    private func startHotkeyRecording(for target: RecordingTarget) {
+        stopHotkeyRecording()
+        recordingTarget = target
         hotkeyError = ""
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return event }
+            guard let self, let activeTarget = self.recordingTarget else { return event }
             if event.keyCode == UInt16(kVK_Escape) {
                 self.stopHotkeyRecording()
                 return nil
             }
             let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-            // Require at least one modifier key (Cmd / Option / Control) for a global trigger hotkey
             guard !flags.intersection([.command, .option, .control]).isEmpty else {
-                self.hotkeyError = "全局热键至少需要包含 ⌘ / ⌥ / ⌃ 之一"
+                self.hotkeyError = "全局快捷键至少需要包含 ⌘ / ⌥ / ⌃ 之一"
                 return nil
             }
 
@@ -178,27 +209,46 @@ final class SettingsViewModel: ObservableObject {
 
             let spec = HotkeySpec(keyCode: UInt32(event.keyCode), modifiers: mask)
             self.stopHotkeyRecording()
-            self.applyHotkey(spec)
+            self.applyHotkey(spec, for: activeTarget)
             return nil
         }
     }
 
     private func stopHotkeyRecording() {
-        isRecordingHotkey = false
+        recordingTarget = nil
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
         }
     }
 
-    private func applyHotkey(_ spec: HotkeySpec) {
-        let ok = onHotkeyChanged(spec)
-        if ok {
-            triggerHotkey = spec
-            hotkeyError = ""
-            saveChanges()
-        } else {
-            hotkeyError = "热键 \(spec.displayString) 可能已被其他应用占用，请换一个组合"
+    private func applyHotkey(_ spec: HotkeySpec, for target: RecordingTarget) {
+        switch target {
+        case .triggerMode:
+            if spec == selectionHotkey {
+                hotkeyError = "不能与划词翻译快捷键重复"
+                return
+            }
+            if onTriggerHotkeyChanged(spec) {
+                triggerHotkey = spec
+                hotkeyError = ""
+                saveChanges()
+            } else {
+                hotkeyError = "热键 \(spec.displayString) 可能已被其他应用占用，请换一个组合"
+            }
+
+        case .selectionTranslate:
+            if spec == triggerHotkey {
+                hotkeyError = "不能与翻译模式开关热键重复"
+                return
+            }
+            if onSelectionHotkeyChanged(spec) {
+                selectionHotkey = spec
+                hotkeyError = ""
+                saveChanges()
+            } else {
+                hotkeyError = "热键 \(spec.displayString) 可能已被其他应用占用，请换一个组合"
+            }
         }
     }
 
@@ -278,38 +328,32 @@ struct SettingsView: View {
                     }
                 }
             } header: {
-                Label("DeepL 翻译引擎（中文 → 英文）", systemImage: "globe")
+                Label("DeepL 翻译引擎", systemImage: "globe")
             }
 
             Section {
-                Toggle("开启翻译模式（开始打字时弹出，不打字自动隐藏）", isOn: $vm.isTranslationModeEnabled)
+                Toggle("开启打字暂存翻译（开始打字时弹出，不打字自动隐藏）", isOn: $vm.isTranslationModeEnabled)
                     .onChange(of: vm.isTranslationModeEnabled) { _, _ in vm.saveChanges() }
 
                 HStack {
-                    Text("翻译模式开关热键")
+                    Text("开关热键")
                     Spacer()
                     Button {
-                        vm.toggleHotkeyRecording()
+                        vm.toggleRecording(.triggerMode)
                     } label: {
-                        Text(vm.isRecordingHotkey ? "请按下组合键... (Esc取消)" : vm.triggerHotkey.displayString)
+                        Text(vm.recordingTarget == .triggerMode ? "请按下组合键... (Esc取消)" : vm.triggerHotkey.displayString)
                             .frame(minWidth: 110)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(vm.isRecordingHotkey ? .orange : .accentColor)
+                    .tint(vm.recordingTarget == .triggerMode ? .orange : .accentColor)
 
                     if vm.triggerHotkey != .defaultTrigger {
                         Button("恢复默认") {
-                            vm.resetDefaultHotkey()
+                            vm.resetDefaultTriggerHotkey()
                         }
                         .buttonStyle(.borderless)
                         .font(.caption)
                     }
-                }
-
-                if !vm.hotkeyError.isEmpty {
-                    Text(vm.hotkeyError)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
                 }
 
                 Picker("两步确认键", selection: $vm.confirmKey) {
@@ -319,14 +363,6 @@ struct SettingsView: View {
                 }
                 .onChange(of: vm.confirmKey) { _, _ in vm.saveChanges() }
 
-                Text("开启后平时完全隐藏；在聊天输入框开始打字时自动弹出暂存区，第 1 次按 \(vm.confirmKey.shortLabel) 翻译，第 2 次按 \(vm.confirmKey.shortLabel) 填入聊天栏并隐藏；删空或按 Esc 也会自动隐藏；按 \(vm.triggerHotkey.displayString) 随时关闭恢复正常输入法。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } header: {
-                Label("开关与快捷键", systemImage: "keyboard")
-            }
-
-            Section {
                 Picker("确认上屏后", selection: $vm.deliveryMode) {
                     ForEach(DeliveryMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
@@ -343,7 +379,53 @@ struct SettingsView: View {
                     }
                     .onChange(of: vm.autoSendKey) { _, _ in vm.saveChanges() }
                 }
+            } header: {
+                Label("发消息 · 打字暂存区（中 → 英）", systemImage: "keyboard")
+            }
 
+            Section {
+                Toggle("开启划词翻译（外语 → 中文，中文 → 英文）", isOn: $vm.isSelectionTranslateEnabled)
+                    .onChange(of: vm.isSelectionTranslateEnabled) { _, _ in vm.saveChanges() }
+
+                HStack {
+                    Text("划词翻译快捷键")
+                    Spacer()
+                    Button {
+                        vm.toggleRecording(.selectionTranslate)
+                    } label: {
+                        Text(vm.recordingTarget == .selectionTranslate ? "请按下组合键... (Esc取消)" : vm.selectionHotkey.displayString)
+                            .frame(minWidth: 110)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(vm.recordingTarget == .selectionTranslate ? .orange : .accentColor)
+
+                    if vm.selectionHotkey != .defaultSelectionHotkey {
+                        Button("恢复默认") {
+                            vm.resetDefaultSelectionHotkey()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
+                }
+
+                Toggle("划选只读文字后按 Enter 直接翻译", isOn: $vm.enableEnterToTranslateSelection)
+                    .disabled(!vm.isSelectionTranslateEnabled)
+                    .onChange(of: vm.enableEnterToTranslateSelection) { _, _ in vm.saveChanges() }
+
+                Text("在微信聊天记录、网页、PDF 等非输入框划选文字后直接按 Enter 即可弹出译文；任意位置（含输入框内）随时可按 \(vm.selectionHotkey.displayString) 翻译。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if !vm.hotkeyError.isEmpty {
+                    Text(vm.hotkeyError)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            } header: {
+                Label("看消息 · 划词翻译", systemImage: "text.magnifyingglass")
+            }
+
+            Section {
                 HStack {
                     Toggle("本地短语缓存（高频短句 0ms 出译文并省额度）", isOn: $vm.enablePhraseCache)
                         .onChange(of: vm.enablePhraseCache) { _, _ in vm.saveChanges() }
@@ -353,18 +435,14 @@ struct SettingsView: View {
                     }
                     .controlSize(.small)
                 }
-            } header: {
-                Label("上屏与发送", systemImage: "paperplane")
-            }
 
-            Section {
                 HStack {
                     Image(systemName: vm.isAccessibilityTrusted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .foregroundStyle(vm.isAccessibilityTrusted ? .green : .orange)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(vm.isAccessibilityTrusted ? "辅助功能权限已开启" : "尚未开启辅助功能权限")
                             .fontWeight(.medium)
-                        Text("用于定位聊天输入框位置，以及将译文自动填入聊天栏。")
+                        Text("用于定位输入框、填入译文以及读取划词选区。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -381,11 +459,11 @@ struct SettingsView: View {
                     }
                 }
             } header: {
-                Label("系统权限", systemImage: "lock.shield")
+                Label("缓存与权限", systemImage: "lock.shield")
             }
         }
         .formStyle(.grouped)
         .padding(.vertical, 4)
-        .frame(width: 500, height: 550)
+        .frame(width: 520, height: 640)
     }
 }
