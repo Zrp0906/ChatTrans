@@ -20,7 +20,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
 
     // Header elements
     private let langBadge = NSTextField(labelWithString: "中 → EN")
-    private let engineBadge = NSTextField(labelWithString: "DeepL")
+    private let engineButton = NSButton(title: "DeepL", target: nil, action: nil)
     private let modeButton = NSButton(title: "", target: nil, action: nil)
     private let powerButton = NSButton(title: "", target: nil, action: nil)
     private let settingsButton = NSButton(title: "", target: nil, action: nil)
@@ -231,9 +231,13 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         langBadge.alignment = .center
         langBadge.translatesAutoresizingMaskIntoConstraints = false
 
-        engineBadge.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        engineBadge.textColor = .secondaryLabelColor
-        engineBadge.translatesAutoresizingMaskIntoConstraints = false
+        engineButton.bezelStyle = .recessed
+        engineButton.isBordered = true
+        engineButton.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        engineButton.target = self
+        engineButton.action = #selector(switchEngineClicked)
+        engineButton.toolTip = "点击切换翻译引擎（DeepL / 有道）"
+        engineButton.translatesAutoresizingMaskIntoConstraints = false
 
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -277,7 +281,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         settingsButton.translatesAutoresizingMaskIntoConstraints = false
 
         headerView.addSubview(langBadge)
-        headerView.addSubview(engineBadge)
+        headerView.addSubview(engineButton)
         headerView.addSubview(spinner)
         headerView.addSubview(modeButton)
         headerView.addSubview(powerButton)
@@ -370,10 +374,11 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
             langBadge.widthAnchor.constraint(equalToConstant: 60),
             langBadge.heightAnchor.constraint(equalToConstant: 19),
 
-            engineBadge.leadingAnchor.constraint(equalTo: langBadge.trailingAnchor, constant: 7),
-            engineBadge.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            engineButton.leadingAnchor.constraint(equalTo: langBadge.trailingAnchor, constant: 6),
+            engineButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            engineButton.heightAnchor.constraint(equalToConstant: 20),
 
-            spinner.leadingAnchor.constraint(equalTo: engineBadge.trailingAnchor, constant: 6),
+            spinner.leadingAnchor.constraint(equalTo: engineButton.trailingAnchor, constant: 6),
             spinner.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
             settingsButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor),
@@ -479,6 +484,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
 
     private func applyConfig(_ config: AppConfig) {
         textView.confirmKey = config.confirmKey
+        engineButton.title = config.activeEngine.shortName
         modeButton.title = config.deliveryMode.shortLabel
         renderState()
     }
@@ -556,6 +562,19 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    @objc private func switchEngineClicked() {
+        ConfigStore.shared.update { cfg in
+            cfg.activeEngine = cfg.activeEngine.next
+        }
+        // If already previewing or showing error, immediately re-translate with the newly selected engine!
+        let text = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty, (stateMachine.previewOutput != nil || stateMachine.errorMessage != nil) {
+            stateMachine.invalidatePreviewForRetranslate()
+            handleConfirm(forceAutoSend: false)
+        }
+        panel.makeFirstResponder(textView)
+    }
+
     @objc private func toggleDeliveryMode() {
         ConfigStore.shared.update { cfg in
             cfg.deliveryMode = (cfg.deliveryMode == .insertOnly) ? .insertAndSend : .insertOnly
@@ -601,7 +620,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
             previewDivider.isHidden = true
             previewContainer.isHidden = true
             fixKeyButton.isHidden = true
-            hintLabel.stringValue = "DeepL 翻译中... · 退格修改 · Esc 取消"
+            hintLabel.stringValue = "\(cfg.activeEngine.shortName) 翻译中... · 退格修改 · Esc 取消"
 
         case .preview(let output):
             spinner.stopAnimation(nil)

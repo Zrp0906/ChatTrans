@@ -31,19 +31,21 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
     // Right card (Translated output)
     private let resultCard = NSView()
     private let resultHeaderLabel = NSTextField(labelWithString: "译文")
-    private let detectedLabel = NSTextField(labelWithString: "DeepL")
+    private let engineButton = NSButton(title: "DeepL", target: nil, action: nil)
+    private let detectedLabel = NSTextField(labelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
     private let copyButton = NSButton(title: "复制译文", target: nil, action: nil)
     private let resultScrollView = NSScrollView()
     private let resultTextView = NSTextView()
-    private let fixKeyButton = NSButton(title: "前往设置填写 DeepL API Key", target: nil, action: nil)
+    private let fixKeyButton = NSButton(title: "前往设置配置翻译密钥", target: nil, action: nil)
     private let resultFooterHint = NSTextField(labelWithString: "⌘C 复制译文 · 关闭窗口后仍在菜单栏后台运行")
 
     private let sourceLanguages: [DeepLLanguage] = DeepLLanguage.allCases
     private let targetLanguages: [DeepLLanguage] = DeepLLanguage.targetLanguages
     private var selectedSource: DeepLLanguage = .auto
     private var selectedTarget: DeepLLanguage = .en
+    private var activeEngine: TranslationEngine = ConfigStore.shared.config.activeEngine
     private var lastDetectedLanguage: DeepLLanguage?
 
     private var currentTranslatedText = ""
@@ -307,6 +309,14 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         resultHeaderLabel.textColor = .secondaryLabelColor
         resultHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        engineButton.bezelStyle = .recessed
+        engineButton.isBordered = true
+        engineButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        engineButton.target = self
+        engineButton.action = #selector(switchEngineClicked)
+        engineButton.toolTip = "点击切换翻译引擎（DeepL / 有道）并立即重译"
+        engineButton.translatesAutoresizingMaskIntoConstraints = false
+
         detectedLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         detectedLabel.textColor = .tertiaryLabelColor
         detectedLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -365,6 +375,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         resultFooterHint.translatesAutoresizingMaskIntoConstraints = false
 
         resultCard.addSubview(resultHeaderLabel)
+        resultCard.addSubview(engineButton)
         resultCard.addSubview(detectedLabel)
         resultCard.addSubview(metaLabel)
         resultCard.addSubview(spinner)
@@ -425,7 +436,11 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
             resultHeaderLabel.topAnchor.constraint(equalTo: resultCard.topAnchor, constant: 10),
             resultHeaderLabel.leadingAnchor.constraint(equalTo: resultCard.leadingAnchor, constant: 12),
 
-            detectedLabel.leadingAnchor.constraint(equalTo: resultHeaderLabel.trailingAnchor, constant: 8),
+            engineButton.leadingAnchor.constraint(equalTo: resultHeaderLabel.trailingAnchor, constant: 8),
+            engineButton.centerYAnchor.constraint(equalTo: resultHeaderLabel.centerYAnchor),
+            engineButton.heightAnchor.constraint(equalToConstant: 20),
+
+            detectedLabel.leadingAnchor.constraint(equalTo: engineButton.trailingAnchor, constant: 6),
             detectedLabel.centerYAnchor.constraint(equalTo: resultHeaderLabel.centerYAnchor),
 
             metaLabel.leadingAnchor.constraint(equalTo: detectedLabel.trailingAnchor, constant: 6),
@@ -502,6 +517,8 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
 
     private func applyConfig(_ cfg: AppConfig) {
         sourceTextView.confirmKey = cfg.confirmKey
+        activeEngine = cfg.activeEngine
+        engineButton.title = cfg.activeEngine.shortName
 
         stagingToggleButton.title = cfg.isTranslationModeEnabled ? "● 打字暂存: 开" : "○ 打字暂存: 关"
         stagingToggleButton.contentTintColor = cfg.isTranslationModeEnabled ? .systemGreen : .secondaryLabelColor
@@ -509,11 +526,11 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         selectionToggleButton.title = cfg.isSelectionTranslateEnabled ? "● 划词: 开" : "○ 划词: 关"
         selectionToggleButton.contentTintColor = cfg.isSelectionTranslateEnabled ? .controlAccentColor : .secondaryLabelColor
 
-        if !cfg.hasAPIKey && currentTranslatedText.isEmpty {
+        if !cfg.isEngineConfigured(activeEngine) && currentTranslatedText.isEmpty {
             resultTextView.textColor = .secondaryLabelColor
-            resultTextView.string = "尚未配置 DeepL API Key，请先点击下方按钮前往设置。"
+            resultTextView.string = "尚未配置 \(activeEngine.displayName) 密钥，请点击下方按钮前往设置。"
             fixKeyButton.isHidden = false
-        } else if cfg.hasAPIKey && !fixKeyButton.isHidden {
+        } else if cfg.isEngineConfigured(activeEngine) && !fixKeyButton.isHidden {
             fixKeyButton.isHidden = true
             if currentTranslatedText.isEmpty {
                 resultTextView.string = ""
@@ -546,13 +563,15 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         copyButton.title = "复制译文"
         fixKeyButton.isHidden = true
         metaLabel.stringValue = ""
-        detectedLabel.stringValue = "DeepL 翻译中..."
+        engineButton.title = activeEngine.shortName
+        detectedLabel.stringValue = "翻译中..."
         resultTextView.textColor = .secondaryLabelColor
         resultTextView.string = "正在翻译..."
         spinner.startAnimation(nil)
 
         let src = selectedSource
         let tgt = selectedTarget
+        let engine = activeEngine
 
         translationTask = Task { @MainActor [weak self] in
             do {
@@ -560,6 +579,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
                     text,
                     source: src,
                     target: tgt,
+                    overrideEngine: engine,
                     bypassCache: bypassCache
                 )
                 guard !Task.isCancelled, let self else { return }
@@ -570,11 +590,10 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
                 if src == .auto, let detected = output.detectedLanguage {
                     self.detectedLabel.stringValue = "识别为\(detected.displayName)"
                 } else {
-                    self.detectedLabel.stringValue = "DeepL"
+                    self.detectedLabel.stringValue = ""
                 }
                 self.metaLabel.stringValue = output.fromCache ? "⚡ 缓存" : "\(output.latencyMs)ms"
-                self.resultTextView.textColor = .labelColor
-                self.resultTextView.string = output.translatedText
+                self.renderResult(output)
                 self.fixKeyButton.isHidden = true
             } catch is CancellationError {
                 return
@@ -582,12 +601,32 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
                 guard let self else { return }
                 self.spinner.stopAnimation(nil)
                 self.currentTranslatedText = ""
-                self.detectedLabel.stringValue = "DeepL"
+                self.detectedLabel.stringValue = ""
                 self.resultTextView.textColor = .systemOrange
                 self.resultTextView.string = error.localizedDescription
-                self.fixKeyButton.isHidden = ConfigStore.shared.config.hasAPIKey
+                self.fixKeyButton.isHidden = ConfigStore.shared.config.isEngineConfigured(engine)
             }
         }
+    }
+
+    private func renderResult(_ output: TranslationOutput) {
+        let attributed = NSMutableAttributedString(
+            string: output.translatedText,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 15, weight: .medium),
+                .foregroundColor: NSColor.labelColor
+            ]
+        )
+        if let dict = output.dictionaryDetails, !dict.isEmpty {
+            attributed.append(NSAttributedString(
+                string: "\n\n" + dict,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 13, weight: .regular),
+                    .foregroundColor: NSColor.secondaryLabelColor
+                ]
+            ))
+        }
+        resultTextView.textStorage?.setAttributedString(attributed)
     }
 
     private func clearAll() {
@@ -649,6 +688,17 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
             sourceTextView.string = currentTranslatedText
             updateSourceMetadata(currentTranslatedText)
             sourceTextView.setSelectedRange(NSRange(location: (currentTranslatedText as NSString).length, length: 0))
+            performTranslation(bypassCache: false)
+        }
+        window?.makeFirstResponder(sourceTextView)
+    }
+
+    @objc private func switchEngineClicked() {
+        let next = activeEngine.next
+        ConfigStore.shared.update { $0.activeEngine = next }
+        activeEngine = next
+        engineButton.title = next.shortName
+        if !sourceTextView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             performTranslation(bypassCache: false)
         }
         window?.makeFirstResponder(sourceTextView)

@@ -88,6 +88,42 @@ public enum DeepLLanguage: String, CaseIterable, Codable, Identifiable, Sendable
         }
     }
 
+    public var youdaoCode: String {
+        switch self {
+        case .auto: return "auto"
+        case .zhHans: return "zh-CHS"
+        case .zhHant: return "zh-CHT"
+        case .en: return "en"
+        case .ja: return "ja"
+        case .ko: return "ko"
+        case .fr: return "fr"
+        case .de: return "de"
+        case .es: return "es"
+        case .ru: return "ru"
+        case .pt: return "pt"
+        case .it: return "it"
+        }
+    }
+
+    public static func fromYoudaoCode(_ raw: String?) -> DeepLLanguage? {
+        guard let raw else { return nil }
+        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch norm {
+        case "zh-chs", "zh", "zh-cn": return .zhHans
+        case "zh-cht", "zh-tw", "zh-hk": return .zhHant
+        case "en": return .en
+        case "ja": return .ja
+        case "ko": return .ko
+        case "fr": return .fr
+        case "de": return .de
+        case "es": return .es
+        case "ru": return .ru
+        case "pt": return .pt
+        case "it": return .it
+        default: return nil
+        }
+    }
+
     public static func fromDeepLCode(_ raw: String?) -> DeepLLanguage? {
         guard let raw else { return nil }
         let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -179,6 +215,9 @@ public struct TranslationOutput: Equatable, Sendable {
     public let detectedSourceLanguage: String?
     public let sourceLanguage: DeepLLanguage
     public let targetLanguage: DeepLLanguage
+    public let engine: TranslationEngine
+    /// Optional dictionary phonetic + explains returned by Youdao for words/short phrases.
+    public let dictionaryDetails: String?
     public let fromCache: Bool
     public let latencyMs: Int
 
@@ -188,6 +227,8 @@ public struct TranslationOutput: Equatable, Sendable {
         detectedSourceLanguage: String? = nil,
         sourceLanguage: DeepLLanguage = .zhHans,
         targetLanguage: DeepLLanguage = .en,
+        engine: TranslationEngine = .deepl,
+        dictionaryDetails: String? = nil,
         fromCache: Bool = false,
         latencyMs: Int = 0
     ) {
@@ -196,12 +237,15 @@ public struct TranslationOutput: Equatable, Sendable {
         self.detectedSourceLanguage = detectedSourceLanguage
         self.sourceLanguage = sourceLanguage
         self.targetLanguage = targetLanguage
+        self.engine = engine
+        self.dictionaryDetails = dictionaryDetails
         self.fromCache = fromCache
         self.latencyMs = latencyMs
     }
 
     public var detectedLanguage: DeepLLanguage? {
         DeepLLanguage.fromDeepLCode(detectedSourceLanguage)
+            ?? DeepLLanguage.fromYoudaoCode(detectedSourceLanguage)
     }
 
     public var directionBadgeText: String {

@@ -49,8 +49,11 @@ final class SettingsViewModel: ObservableObject {
         case selectionTranslate
     }
 
+    @Published var activeEngine: TranslationEngine = .deepl
     @Published var deeplAPIKey: String = ""
     @Published var forceProEndpoint: Bool = false
+    @Published var youdaoAppKey: String = ""
+    @Published var youdaoAppSecret: String = ""
     @Published var triggerHotkey: HotkeySpec = .defaultTrigger
     @Published var confirmKey: ConfirmKey = .enter
     @Published var deliveryMode: DeliveryMode = .insertOnly
@@ -63,6 +66,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var enableEnterToTranslateSelection: Bool = true
 
     @Published var showAPIKey: Bool = false
+    @Published var showYoudaoSecret: Bool = false
     @Published var isTestingConnection: Bool = false
     @Published var testStatusMessage: String = ""
     @Published var testStatusIsSuccess: Bool = false
@@ -96,8 +100,11 @@ final class SettingsViewModel: ObservableObject {
 
     func reloadFromStore() {
         let cfg = ConfigStore.shared.config
+        activeEngine = cfg.activeEngine
         deeplAPIKey = cfg.deeplAPIKey
         forceProEndpoint = cfg.forceProEndpoint
+        youdaoAppKey = cfg.youdaoAppKey
+        youdaoAppSecret = cfg.youdaoAppSecret
         triggerHotkey = cfg.triggerHotkey
         confirmKey = cfg.confirmKey
         deliveryMode = cfg.deliveryMode
@@ -112,8 +119,11 @@ final class SettingsViewModel: ObservableObject {
 
     func saveChanges() {
         ConfigStore.shared.update { cfg in
+            cfg.activeEngine = activeEngine
             cfg.deeplAPIKey = deeplAPIKey
             cfg.forceProEndpoint = forceProEndpoint
+            cfg.youdaoAppKey = youdaoAppKey
+            cfg.youdaoAppSecret = youdaoAppSecret
             cfg.triggerHotkey = triggerHotkey
             cfg.confirmKey = confirmKey
             cfg.deliveryMode = deliveryMode
@@ -139,30 +149,58 @@ final class SettingsViewModel: ObservableObject {
 
     func testConnection() {
         saveChanges()
-        let key = deeplAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            testStatusIsSuccess = false
-            testStatusMessage = "请先输入 DeepL API Key"
-            return
-        }
-
-        isTestingConnection = true
-        testStatusMessage = "正在连接 DeepL..."
-        testStatusIsSuccess = false
-
-        Task {
-            do {
-                let result = try await TranslationService.shared.testConnection(
-                    apiKey: key,
-                    forcePro: forceProEndpoint
-                )
-                isTestingConnection = false
-                testStatusIsSuccess = true
-                testStatusMessage = "连接成功：\"\(result.translatedText)\"（\(result.latencyMs)ms）"
-            } catch {
-                isTestingConnection = false
+        switch activeEngine {
+        case .deepl:
+            let key = deeplAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else {
                 testStatusIsSuccess = false
-                testStatusMessage = error.localizedDescription
+                testStatusMessage = "请先输入 DeepL API Key"
+                return
+            }
+            isTestingConnection = true
+            testStatusMessage = "正在连接 DeepL..."
+            testStatusIsSuccess = false
+            Task {
+                do {
+                    let result = try await TranslationService.shared.testConnection(
+                        apiKey: key,
+                        forcePro: forceProEndpoint
+                    )
+                    isTestingConnection = false
+                    testStatusIsSuccess = true
+                    testStatusMessage = "DeepL 连接成功：\"\(result.translatedText)\"（\(result.latencyMs)ms）"
+                } catch {
+                    isTestingConnection = false
+                    testStatusIsSuccess = false
+                    testStatusMessage = error.localizedDescription
+                }
+            }
+
+        case .youdao:
+            let appKey = youdaoAppKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let secret = youdaoAppSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !appKey.isEmpty && !secret.isEmpty else {
+                testStatusIsSuccess = false
+                testStatusMessage = "请先输入有道应用 ID 和应用密钥"
+                return
+            }
+            isTestingConnection = true
+            testStatusMessage = "正在连接有道智云..."
+            testStatusIsSuccess = false
+            Task {
+                do {
+                    let result = try await TranslationService.shared.testYoudaoConnection(
+                        appKey: appKey,
+                        appSecret: secret
+                    )
+                    isTestingConnection = false
+                    testStatusIsSuccess = true
+                    testStatusMessage = "有道连接成功：\"\(result.translatedText)\"（\(result.latencyMs)ms）"
+                } catch {
+                    isTestingConnection = false
+                    testStatusIsSuccess = false
+                    testStatusMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -281,32 +319,73 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
-                HStack(spacing: 8) {
-                    Group {
-                        if vm.showAPIKey {
-                            TextField("输入 DeepL API Key（例如 xxxxxxxx-xxxx...:fx）", text: $vm.deeplAPIKey)
-                        } else {
-                            SecureField("输入 DeepL API Key（例如 xxxxxxxx-xxxx...:fx）", text: $vm.deeplAPIKey)
-                        }
+                Picker("当前默认引擎", selection: $vm.activeEngine) {
+                    ForEach(TranslationEngine.allCases) { engine in
+                        Text(engine.displayName).tag(engine)
                     }
-                    .textFieldStyle(.roundedBorder)
-                    .onChange(of: vm.deeplAPIKey) { _, _ in vm.saveChanges() }
-
-                    Button {
-                        vm.showAPIKey.toggle()
-                    } label: {
-                        Image(systemName: vm.showAPIKey ? "eye.slash" : "eye")
-                    }
-                    .buttonStyle(.borderless)
-                    .help(vm.showAPIKey ? "隐藏 Key" : "显示 Key")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: vm.activeEngine) { _, _ in
+                    vm.testStatusMessage = ""
+                    vm.saveChanges()
                 }
 
-                Toggle("强制使用 DeepL Pro 端点", isOn: $vm.forceProEndpoint)
-                    .onChange(of: vm.forceProEndpoint) { _, _ in vm.saveChanges() }
+                if vm.activeEngine == .deepl {
+                    HStack(spacing: 8) {
+                        Group {
+                            if vm.showAPIKey {
+                                TextField("输入 DeepL API Key（例如 xxxxxxxx-xxxx...:fx）", text: $vm.deeplAPIKey)
+                            } else {
+                                SecureField("输入 DeepL API Key（例如 xxxxxxxx-xxxx...:fx）", text: $vm.deeplAPIKey)
+                            }
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: vm.deeplAPIKey) { _, _ in vm.saveChanges() }
 
-                Text(vm.endpointHint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                        Button {
+                            vm.showAPIKey.toggle()
+                        } label: {
+                            Image(systemName: vm.showAPIKey ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                        .help(vm.showAPIKey ? "隐藏 Key" : "显示 Key")
+                    }
+
+                    Toggle("强制使用 DeepL Pro 端点", isOn: $vm.forceProEndpoint)
+                        .onChange(of: vm.forceProEndpoint) { _, _ in vm.saveChanges() }
+
+                    Text(vm.endpointHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    TextField("输入有道智云应用 ID（AppKey）", text: $vm.youdaoAppKey)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: vm.youdaoAppKey) { _, _ in vm.saveChanges() }
+
+                    HStack(spacing: 8) {
+                        Group {
+                            if vm.showYoudaoSecret {
+                                TextField("输入有道智云应用密钥（AppSecret）", text: $vm.youdaoAppSecret)
+                            } else {
+                                SecureField("输入有道智云应用密钥（AppSecret）", text: $vm.youdaoAppSecret)
+                            }
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: vm.youdaoAppSecret) { _, _ in vm.saveChanges() }
+
+                        Button {
+                            vm.showYoudaoSecret.toggle()
+                        } label: {
+                            Image(systemName: vm.showYoudaoSecret ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                        .help(vm.showYoudaoSecret ? "隐藏密钥" : "显示密钥")
+                    }
+
+                    Text("在有道智云控制台（ai.youdao.com）创建应用并绑定「文本翻译」服务即可获取。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 HStack(spacing: 10) {
                     Button {
@@ -315,7 +394,7 @@ struct SettingsView: View {
                         if vm.isTestingConnection {
                             ProgressView().controlSize(.small)
                         } else {
-                            Text("测试连接")
+                            Text("测试 \(vm.activeEngine.shortName) 连接")
                         }
                     }
                     .disabled(vm.isTestingConnection)
@@ -328,7 +407,7 @@ struct SettingsView: View {
                     }
                 }
             } header: {
-                Label("DeepL 翻译引擎", systemImage: "globe")
+                Label("翻译引擎（支持随时切换）", systemImage: "globe")
             }
 
             Section {

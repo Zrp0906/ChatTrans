@@ -1,5 +1,34 @@
 import Foundation
 
+/// Selectable translation engine backend.
+public enum TranslationEngine: String, CaseIterable, Codable, Identifiable, Sendable {
+    case deepl = "deepl"
+    case youdao = "youdao"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .deepl: return "DeepL API"
+        case .youdao: return "有道智云翻译"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .deepl: return "DeepL"
+        case .youdao: return "有道"
+        }
+    }
+
+    public var next: TranslationEngine {
+        switch self {
+        case .deepl: return .youdao
+        case .youdao: return .deepl
+        }
+    }
+}
+
 /// Key used for the 2-step flow: Step 1 translates, Step 2 inserts into the chat input box.
 public enum ConfirmKey: String, CaseIterable, Codable, Identifiable, Sendable {
     case enter = "enter"
@@ -156,9 +185,12 @@ public struct HotkeySpec: Codable, Equatable, Sendable {
 
 /// Application configuration persisted locally at ~/Library/Application Support/ChatTrans/config.json (0600).
 public struct AppConfig: Codable, Equatable, Sendable {
+    public var activeEngine: TranslationEngine
     public var deeplAPIKey: String
     /// Optional override: if false, `:fx` keys auto-use Free API and non-`:fx` keys use Pro API.
     public var forceProEndpoint: Bool
+    public var youdaoAppKey: String
+    public var youdaoAppSecret: String
     public var triggerHotkey: HotkeySpec
     public var confirmKey: ConfirmKey
     public var deliveryMode: DeliveryMode
@@ -174,8 +206,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var enableEnterToTranslateSelection: Bool
 
     public init(
+        activeEngine: TranslationEngine = .deepl,
         deeplAPIKey: String = "",
         forceProEndpoint: Bool = false,
+        youdaoAppKey: String = "",
+        youdaoAppSecret: String = "",
         triggerHotkey: HotkeySpec = .defaultTrigger,
         confirmKey: ConfirmKey = .enter,
         deliveryMode: DeliveryMode = .insertOnly,
@@ -186,8 +221,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
         selectionHotkey: HotkeySpec = .defaultSelectionHotkey,
         enableEnterToTranslateSelection: Bool = true
     ) {
+        self.activeEngine = activeEngine
         self.deeplAPIKey = deeplAPIKey
         self.forceProEndpoint = forceProEndpoint
+        self.youdaoAppKey = youdaoAppKey
+        self.youdaoAppSecret = youdaoAppSecret
         self.triggerHotkey = triggerHotkey
         self.confirmKey = confirmKey
         self.deliveryMode = deliveryMode
@@ -202,8 +240,11 @@ public struct AppConfig: Codable, Equatable, Sendable {
     // Backwards-compatible decoding for existing V1 config.json files
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.activeEngine = try c.decodeIfPresent(TranslationEngine.self, forKey: .activeEngine) ?? .deepl
         self.deeplAPIKey = try c.decodeIfPresent(String.self, forKey: .deeplAPIKey) ?? ""
         self.forceProEndpoint = try c.decodeIfPresent(Bool.self, forKey: .forceProEndpoint) ?? false
+        self.youdaoAppKey = try c.decodeIfPresent(String.self, forKey: .youdaoAppKey) ?? ""
+        self.youdaoAppSecret = try c.decodeIfPresent(String.self, forKey: .youdaoAppSecret) ?? ""
         self.triggerHotkey = try c.decodeIfPresent(HotkeySpec.self, forKey: .triggerHotkey) ?? .defaultTrigger
         self.confirmKey = try c.decodeIfPresent(ConfirmKey.self, forKey: .confirmKey) ?? .enter
         self.deliveryMode = try c.decodeIfPresent(DeliveryMode.self, forKey: .deliveryMode) ?? .insertOnly
@@ -219,8 +260,25 @@ public struct AppConfig: Codable, Equatable, Sendable {
         deeplAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    public var trimmedYoudaoAppKey: String {
+        youdaoAppKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var trimmedYoudaoAppSecret: String {
+        youdaoAppSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func isEngineConfigured(_ engine: TranslationEngine) -> Bool {
+        switch engine {
+        case .deepl:
+            return !trimmedAPIKey.isEmpty
+        case .youdao:
+            return !trimmedYoudaoAppKey.isEmpty && !trimmedYoudaoAppSecret.isEmpty
+        }
+    }
+
     public var hasAPIKey: Bool {
-        !trimmedAPIKey.isEmpty
+        isEngineConfigured(activeEngine)
     }
 }
 

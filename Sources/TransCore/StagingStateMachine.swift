@@ -42,6 +42,11 @@ public struct StagingStateMachine: Equatable, Sendable {
         phase = .editing
     }
 
+    /// Drops an existing preview/error back to `.editing` without clearing `inputText` (e.g. when switching engines).
+    public mutating func invalidatePreviewForRetranslate() {
+        phase = .editing
+    }
+
     /// Called whenever the user types, deletes, or pastes text inside the staging text box.
     /// Automatically drops back to `.editing` if the user modifies text after seeing a preview or error.
     @discardableResult

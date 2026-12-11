@@ -10,6 +10,8 @@ public final class StatusBarController: NSObject {
     private let openMainWindowItem = NSMenuItem(title: "打开翻译窗口", action: #selector(openMainWindowClicked), keyEquivalent: "")
     private let toggleModeItem = NSMenuItem(title: "翻译模式", action: #selector(toggleModeClicked), keyEquivalent: "")
     private let toggleSelectionItem = NSMenuItem(title: "划词翻译", action: #selector(toggleSelectionClicked), keyEquivalent: "")
+    private let engineDeepLItem = NSMenuItem(title: "DeepL API", action: #selector(selectDeepLEngine), keyEquivalent: "")
+    private let engineYoudaoItem = NSMenuItem(title: "有道智云翻译", action: #selector(selectYoudaoEngine), keyEquivalent: "")
     private let insertOnlyItem = NSMenuItem(title: "仅填入聊天栏（等我手动发）", action: #selector(selectInsertOnly), keyEquivalent: "")
     private let insertAndSendItem = NSMenuItem(title: "填入并自动发送", action: #selector(selectInsertAndSend), keyEquivalent: "")
     private let permissionItem = NSMenuItem(title: "辅助功能权限", action: #selector(permissionClicked), keyEquivalent: "")
@@ -45,7 +47,7 @@ public final class StatusBarController: NSObject {
     private func setupMenu() {
         menu.delegate = self
 
-        for item in [openMainWindowItem, toggleModeItem, toggleSelectionItem, insertOnlyItem, insertAndSendItem, permissionItem, settingsItem, quitItem] {
+        for item in [openMainWindowItem, toggleModeItem, toggleSelectionItem, engineDeepLItem, engineYoudaoItem, insertOnlyItem, insertAndSendItem, permissionItem, settingsItem, quitItem] {
             item.target = self
         }
 
@@ -53,6 +55,13 @@ public final class StatusBarController: NSObject {
         menu.addItem(.separator())
         menu.addItem(toggleModeItem)
         menu.addItem(toggleSelectionItem)
+        menu.addItem(.separator())
+
+        let engineHeader = NSMenuItem(title: "翻译引擎", action: nil, keyEquivalent: "")
+        engineHeader.isEnabled = false
+        menu.addItem(engineHeader)
+        menu.addItem(engineDeepLItem)
+        menu.addItem(engineYoudaoItem)
         menu.addItem(.separator())
 
         let deliveryHeader = NSMenuItem(title: "确认上屏方式", action: nil, keyEquivalent: "")
@@ -100,6 +109,9 @@ public final class StatusBarController: NSObject {
             : "划词翻译：已关闭"
         toggleSelectionItem.state = config.isSelectionTranslateEnabled ? .on : .off
 
+        engineDeepLItem.state = (config.activeEngine == .deepl) ? .on : .off
+        engineYoudaoItem.state = (config.activeEngine == .youdao) ? .on : .off
+
         insertOnlyItem.state = (config.deliveryMode == .insertOnly) ? .on : .off
         insertAndSendItem.state = (config.deliveryMode == .insertAndSend) ? .on : .off
 
@@ -120,6 +132,14 @@ public final class StatusBarController: NSObject {
 
     @objc private func toggleSelectionClicked() {
         onToggleSelectionTranslate?()
+    }
+
+    @objc private func selectDeepLEngine() {
+        ConfigStore.shared.update { $0.activeEngine = .deepl }
+    }
+
+    @objc private func selectYoudaoEngine() {
+        ConfigStore.shared.update { $0.activeEngine = .youdao }
     }
 
     @objc private func selectInsertOnly() {

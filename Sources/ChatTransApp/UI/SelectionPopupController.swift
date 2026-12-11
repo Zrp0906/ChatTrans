@@ -164,7 +164,8 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
     private let sourceTextView = PopupSourceTextView.make(frame: NSRect(x: 0, y: 0, width: 400, height: 48))
 
     // Middle status + action bar
-    private let statusLabel = NSTextField(labelWithString: "DeepL")
+    private let engineButton = NSButton(title: "DeepL", target: nil, action: nil)
+    private let statusLabel = NSTextField(labelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
     private let translateButton = NSButton(title: "翻译", target: nil, action: nil)
@@ -190,6 +191,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
 
     private var selectedSource: DeepLLanguage = .auto
     private var selectedTarget: DeepLLanguage = .zhHans
+    private var activeEngine: TranslationEngine = ConfigStore.shared.config.activeEngine
     private var lastDetectedLanguage: DeepLLanguage?
 
     private var isPinned = false
@@ -216,7 +218,12 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
 
         configObserverID = ConfigStore.shared.addObserver { [weak self] cfg in
             Task { @MainActor [weak self] in
-                self?.sourceTextView.confirmKey = cfg.confirmKey
+                guard let self else { return }
+                self.sourceTextView.confirmKey = cfg.confirmKey
+                if !self.panel.isVisible {
+                    self.activeEngine = cfg.activeEngine
+                    self.engineButton.title = cfg.activeEngine.shortName
+                }
             }
         }
     }
@@ -245,6 +252,8 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         let inferred = DeepLClient.inferDirection(for: trimmed)
         selectedSource = inferred.sourceLanguage
         selectedTarget = inferred.targetLanguage
+        activeEngine = ConfigStore.shared.config.activeEngine
+        engineButton.title = activeEngine.shortName
         lastDetectedLanguage = nil
         syncLanguagePopups()
 
@@ -299,7 +308,8 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         copyButton.title = "复制"
         fixKeyButton.isHidden = true
         metaLabel.stringValue = ""
-        statusLabel.stringValue = "DeepL 翻译中..."
+        engineButton.title = activeEngine.shortName
+        statusLabel.stringValue = "翻译中..."
         resultTextView.textColor = .secondaryLabelColor
         resultTextView.string = "正在翻译..."
         spinner.startAnimation(nil)
@@ -307,6 +317,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
 
         let src = selectedSource
         let tgt = selectedTarget
+        let engine = activeEngine
 
         translationTask = Task { @MainActor [weak self] in
             do {
@@ -314,6 +325,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
                     text,
                     source: src,
                     target: tgt,
+                    overrideEngine: engine,
                     bypassCache: bypassCache
                 )
                 guard !Task.isCancelled, let self else { return }
@@ -322,14 +334,13 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
                 self.lastDetectedLanguage = output.detectedLanguage
 
                 if src == .auto, let detected = output.detectedLanguage {
-                    self.statusLabel.stringValue = "DeepL · 识别为\(detected.displayName)"
+                    self.statusLabel.stringValue = "识别为\(detected.displayName)"
                 } else {
-                    self.statusLabel.stringValue = "DeepL"
+                    self.statusLabel.stringValue = ""
                 }
 
                 self.metaLabel.stringValue = output.fromCache ? "⚡ 缓存" : "\(output.latencyMs)ms"
-                self.resultTextView.textColor = .labelColor
-                self.resultTextView.string = output.translatedText
+                self.renderResult(output)
                 self.fixKeyButton.isHidden = true
                 self.resizeKeepingTopAnchored()
             } catch is CancellationError {
@@ -338,13 +349,33 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
                 guard let self else { return }
                 self.spinner.stopAnimation(nil)
                 self.currentTranslatedText = ""
-                self.statusLabel.stringValue = "DeepL"
+                self.statusLabel.stringValue = ""
                 self.resultTextView.textColor = .systemOrange
                 self.resultTextView.string = error.localizedDescription
-                self.fixKeyButton.isHidden = ConfigStore.shared.config.hasAPIKey
+                self.fixKeyButton.isHidden = ConfigStore.shared.config.isEngineConfigured(engine)
                 self.resizeKeepingTopAnchored()
             }
         }
+    }
+
+    private func renderResult(_ output: TranslationOutput) {
+        let attributed = NSMutableAttributedString(
+            string: output.translatedText,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 15, weight: .medium),
+                .foregroundColor: NSColor.labelColor
+            ]
+        )
+        if let dict = output.dictionaryDetails, !dict.isEmpty {
+            attributed.append(NSAttributedString(
+                string: "\n\n" + dict,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
+                    .foregroundColor: NSColor.secondaryLabelColor
+                ]
+            ))
+        }
+        resultTextView.textStorage?.setAttributedString(attributed)
     }
 
     // MARK: - NSWindowDelegate
@@ -468,7 +499,15 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         let actionBar = NSView()
         actionBar.translatesAutoresizingMaskIntoConstraints = false
 
-        statusLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        engineButton.bezelStyle = .recessed
+        engineButton.isBordered = true
+        engineButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        engineButton.target = self
+        engineButton.action = #selector(switchEngineClicked)
+        engineButton.toolTip = "点击切换翻译引擎（DeepL / 有道）并立即重译"
+        engineButton.translatesAutoresizingMaskIntoConstraints = false
+
+        statusLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -497,6 +536,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         copyButton.toolTip = "复制译文（⌘C）"
         copyButton.translatesAutoresizingMaskIntoConstraints = false
 
+        actionBar.addSubview(engineButton)
         actionBar.addSubview(statusLabel)
         actionBar.addSubview(metaLabel)
         actionBar.addSubview(spinner)
@@ -606,7 +646,11 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
             actionBar.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor, constant: -12),
             actionBar.heightAnchor.constraint(equalToConstant: 22),
 
-            statusLabel.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor),
+            engineButton.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor),
+            engineButton.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
+            engineButton.heightAnchor.constraint(equalToConstant: 20),
+
+            statusLabel.leadingAnchor.constraint(equalTo: engineButton.trailingAnchor, constant: 6),
             statusLabel.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
 
             metaLabel.leadingAnchor.constraint(equalTo: statusLabel.trailingAnchor, constant: 6),
@@ -750,6 +794,13 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
             sourceTextView.string = currentTranslatedText
             sourceTextView.setSelectedRange(NSRange(location: (currentTranslatedText as NSString).length, length: 0))
         }
+        performTranslation(bypassCache: false)
+        panel.makeFirstResponder(sourceTextView)
+    }
+
+    @objc private func switchEngineClicked() {
+        activeEngine = activeEngine.next
+        engineButton.title = activeEngine.shortName
         performTranslation(bypassCache: false)
         panel.makeFirstResponder(sourceTextView)
     }

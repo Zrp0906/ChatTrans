@@ -1,10 +1,11 @@
 import Foundation
 
-/// Coordinates DeepL API translation with lightweight in-memory phrase caching.
+/// Coordinates selectable translation engines (DeepL / Youdao) with lightweight in-memory phrase caching.
 public final class TranslationService: @unchecked Sendable {
     public static let shared = TranslationService()
 
-    private let client: DeepLClient
+    private let deeplClient: DeepLClient
+    private let youdaoClient: YoudaoClient
     private let cache: PhraseCache
     private let configStore: ConfigStore
 
@@ -14,33 +15,52 @@ public final class TranslationService: @unchecked Sendable {
         cache: PhraseCache = PhraseCache()
     ) {
         self.configStore = configStore
-        self.client = DeepLClient(http: http)
+        self.deeplClient = DeepLClient(http: http)
+        self.youdaoClient = YoudaoClient(http: http)
         self.cache = cache
     }
 
     /// Translate Chinese -> English (used by the outgoing staging bar).
-    public func translate(_ rawText: String, bypassCache: Bool = false) async throws -> TranslationOutput {
-        try await translate(rawText, source: .zhHans, target: .en, bypassCache: bypassCache)
+    public func translate(
+        _ rawText: String,
+        overrideEngine: TranslationEngine? = nil,
+        bypassCache: Bool = false
+    ) async throws -> TranslationOutput {
+        try await translate(
+            rawText,
+            source: .zhHans,
+            target: .en,
+            overrideEngine: overrideEngine,
+            bypassCache: bypassCache
+        )
     }
 
     /// Automatically infer direction for highlighted/selected text (Foreign -> Chinese, Chinese -> English).
-    public func translateSelection(_ rawText: String, bypassCache: Bool = false) async throws -> TranslationOutput {
+    public func translateSelection(
+        _ rawText: String,
+        overrideEngine: TranslationEngine? = nil,
+        bypassCache: Bool = false
+    ) async throws -> TranslationOutput {
         let direction = DeepLClient.inferDirection(for: rawText)
         return try await translate(
             rawText,
             source: direction.sourceLanguage,
             target: direction.targetLanguage,
+            overrideEngine: overrideEngine,
             bypassCache: bypassCache
         )
     }
 
-    /// Translate using explicit source & target languages (used by selectable popup dropdowns).
+    /// Translate using explicit source & target languages and the active (or overridden) engine.
     public func translate(
         _ rawText: String,
         source: DeepLLanguage,
         target: DeepLLanguage,
+        overrideEngine: TranslationEngine? = nil,
         bypassCache: Bool = false
     ) async throws -> TranslationOutput {
+        let cfg = configStore.config
+        let engine = overrideEngine ?? cfg.activeEngine
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return TranslationOutput(
@@ -48,6 +68,7 @@ public final class TranslationService: @unchecked Sendable {
                 translatedText: "",
                 sourceLanguage: source,
                 targetLanguage: target,
+                engine: engine,
                 fromCache: true,
                 latencyMs: 0
             )
@@ -60,13 +81,13 @@ public final class TranslationService: @unchecked Sendable {
                 detectedSourceLanguage: source.deeplSourceCode,
                 sourceLanguage: source,
                 targetLanguage: target,
+                engine: engine,
                 fromCache: true,
                 latencyMs: 0
             )
         }
 
-        let cfg = configStore.config
-        let cacheKey = "\(source.rawValue)->\(target.rawValue)|\(trimmed)"
+        let cacheKey = "\(engine.rawValue)|\(source.rawValue)->\(target.rawValue)|\(trimmed)"
         if cfg.enablePhraseCache && !bypassCache {
             if let cached = await cache.get(cacheKey) {
                 return TranslationOutput(
@@ -75,19 +96,32 @@ public final class TranslationService: @unchecked Sendable {
                     detectedSourceLanguage: source.deeplSourceCode,
                     sourceLanguage: source,
                     targetLanguage: target,
+                    engine: engine,
                     fromCache: true,
                     latencyMs: 0
                 )
             }
         }
 
-        let result = try await client.translate(
-            text: trimmed,
-            source: source,
-            target: target,
-            apiKey: cfg.trimmedAPIKey,
-            forcePro: cfg.forceProEndpoint
-        )
+        let result: TranslationOutput
+        switch engine {
+        case .deepl:
+            result = try await deeplClient.translate(
+                text: trimmed,
+                source: source,
+                target: target,
+                apiKey: cfg.trimmedAPIKey,
+                forcePro: cfg.forceProEndpoint
+            )
+        case .youdao:
+            result = try await youdaoClient.translate(
+                text: trimmed,
+                source: source,
+                target: target,
+                appKey: cfg.trimmedYoudaoAppKey,
+                appSecret: cfg.trimmedYoudaoAppSecret
+            )
+        }
 
         if cfg.enablePhraseCache {
             await cache.set(result.translatedText, for: cacheKey)
@@ -95,14 +129,25 @@ public final class TranslationService: @unchecked Sendable {
         return result
     }
 
-    /// Test a candidate API key directly from the Settings screen without polluting the cache.
+    /// Test a candidate DeepL API key directly from Settings.
     public func testConnection(apiKey: String, forcePro: Bool) async throws -> TranslationOutput {
-        try await client.translate(
+        try await deeplClient.translate(
             text: "你好，测试连接",
             source: .zhHans,
             target: .en,
             apiKey: apiKey,
             forcePro: forcePro
+        )
+    }
+
+    /// Test candidate Youdao AppKey + AppSecret directly from Settings.
+    public func testYoudaoConnection(appKey: String, appSecret: String) async throws -> TranslationOutput {
+        try await youdaoClient.translate(
+            text: "你好，测试连接",
+            source: .zhHans,
+            target: .en,
+            appKey: appKey,
+            appSecret: appSecret
         )
     }
 
