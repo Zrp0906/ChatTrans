@@ -1,0 +1,40 @@
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Swift Package Manager & Xcode build artifacts
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+*.dSYM/
+*.dSYM
+
+# Packaged app bundles & releases
+dist/
+*.app/
+*.dmg
+*.pkg
+*.zip
+
+# Secrets, local configuration & signing material
+.env
+.env.*
+config.json
+*.local.json
+secrets.*
+*.key
+*.pem
+*.p12
+*.cer
+*.mobileprovision
+
+# Editors & logs
+.vscode/
+.idea/
+*.swp
+*~
+*.log

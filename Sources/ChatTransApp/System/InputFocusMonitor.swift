@@ -1,0 +1,333 @@
+import ApplicationServices
+import Carbon
+import Cocoa
+import TransCore
+
+/// Snapshot of a currently focused editable text input in another application.
+public struct FocusedInputInfo: Equatable {
+    public let app: NSRunningApplication
+    public let anchor: CaretLocator.Anchor
+    public let fingerprint: String
+
+    public static func == (lhs: FocusedInputInfo, rhs: FocusedInputInfo) -> Bool {
+        lhs.app.processIdentifier == rhs.app.processIdentifier &&
+        lhs.fingerprint == rhs.fingerprint &&
+        abs(lhs.anchor.rect.origin.x - rhs.anchor.rect.origin.x) < 4 &&
+        abs(lhs.anchor.rect.origin.y - rhs.anchor.rect.origin.y) < 4
+    }
+}
+
+/// Quietly tracks whether an editable text input in another macOS application currently has focus,
+/// without ever showing UI by itself. Used to arm/disarm `TypingInterceptTap` so the staging bar
+/// pops up ONLY when the user actually starts typing.
+@MainActor
+public final class InputFocusMonitor {
+    public private(set) var currentInput: FocusedInputInfo?
+    public var onInputFocusChanged: ((FocusedInputInfo?) -> Void)?
+
+    private var isRunning = false
+    private var pollTimer: Timer?
+    private var appActivateObserver: NSObjectProtocol?
+    private var mouseMonitor: Any?
+    private var keyMonitor: Any?
+
+    public init() {}
+
+    deinit {
+        if let obs = appActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let m = mouseMonitor { NSEvent.removeMonitor(m) }
+        if let k = keyMonitor { NSEvent.removeMonitor(k) }
+        pollTimer?.invalidate()
+    }
+
+    public func start() {
+        guard !isRunning else { return }
+        isRunning = true
+
+        // 1. App activation changes (check early and after focus settles)
+        appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 45_000_000)
+                self?.evaluateNow()
+                try? await Task.sleep(nanoseconds: 110_000_000)
+                self?.evaluateNow()
+            }
+        }
+
+        // 2. Mouse clicks in other apps (clicking into or out of a chat input box)
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 25_000_000)
+                self?.evaluateNow()
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                self?.evaluateNow()
+            }
+        }
+
+        // 3. Tab / Escape focus changes
+        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            let keyCode = Int(event.keyCode)
+            if keyCode == kVK_Tab || keyCode == kVK_Escape {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    self?.evaluateNow()
+                }
+            }
+        }
+
+        // 4. Lightweight periodic sync
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.30, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.evaluateNow()
+            }
+        }
+
+        evaluateNow()
+    }
+
+    public func stop() {
+        guard isRunning else { return }
+        isRunning = false
+        currentInput = nil
+
+        if let obs = appActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            appActivateObserver = nil
+        }
+        if let m = mouseMonitor {
+            NSEvent.removeMonitor(m)
+            mouseMonitor = nil
+        }
+        if let k = keyMonitor {
+            NSEvent.removeMonitor(k)
+            keyMonitor = nil
+        }
+        pollTimer?.invalidate()
+        pollTimer = nil
+        onInputFocusChanged?(nil)
+    }
+
+    public func evaluateNow() {
+        guard isRunning else { return }
+        guard let front = NSWorkspace.shared.frontmostApplication else {
+            currentInput = nil
+            onInputFocusChanged?(nil)
+            return
+        }
+        // When ChatTrans itself is frontmost (staging bar or Settings), don't arm tap for external apps
+        if front.bundleIdentifier == Bundle.main.bundleIdentifier {
+            onInputFocusChanged?(nil)
+            return
+        }
+        let info = Self.inspectFocusedInput(frontmostApp: front)
+        currentInput = info
+        onInputFocusChanged?(info)
+    }
+
+    /// Chat apps with custom Qt / canvas composers that often do not expose standard AXTextArea roles.
+    nonisolated public static let customCanvasChatBundleIDs: Set<String> = [
+        "com.tencent.xinWeChat",
+        "com.tencent.qq",
+        "com.tencent.WeWorkMac"
+    ]
+
+    /// Inspect the currently focused UI element in `frontmostApp` via Accessibility.
+    /// Returns nil if Accessibility is unavailable, the element is not an editable text input, or it's a password field.
+    public static func inspectFocusedInput(frontmostApp: NSRunningApplication? = nil) -> FocusedInputInfo? {
+        guard AccessibilityPermission.isTrusted else { return nil }
+        let app = frontmostApp ?? NSWorkspace.shared.frontmostApplication
+        guard let app, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return nil }
+
+        let bundleID = app.bundleIdentifier ?? ""
+        let isCustomCanvasChat = customCanvasChatBundleIDs.contains(bundleID)
+
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        if isCustomCanvasChat {
+            AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+
+        let element = readFocusedElement(from: axApp)
+
+        // Never intercept secure password fields in any app (including custom chat apps)
+        if let element, isSecureField(element) {
+            return nil
+        }
+
+        let editableByAX = element.map { isEditableTextInputOrAncestor($0) } ?? false
+
+        if !editableByAX {
+            // For custom Qt/canvas chat apps like WeChat 4.x where AXFocusedUIElement is absent or non-standard,
+            // arm typing interception whenever a normal chat window is active (bare a-z keys are only for typing).
+            guard isCustomCanvasChat else { return nil }
+        }
+
+        let anchor = CaretLocator.locateActiveInput(frontmostApp: app)
+        let windowTitle = readFocusedWindowTitle(from: axApp) ?? readStringAttribute(kAXTitleAttribute as CFString, from: axApp) ?? ""
+        let role = element.flatMap { readStringAttribute(kAXRoleAttribute as CFString, from: $0) } ?? "custom-chat"
+        let elemRect = element.map { readElementOriginBucket(from: $0) } ?? "window"
+        let fingerprint = "\(app.processIdentifier)|\(windowTitle)|\(role)|\(elemRect)"
+
+        return FocusedInputInfo(app: app, anchor: anchor, fingerprint: fingerprint)
+    }
+
+    // MARK: - Accessibility Element Inspection
+
+    private static func readFocusedElement(from axApp: AXUIElement) -> AXUIElement? {
+        var focusedValue: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedValue) == .success,
+           let elemObj = focusedValue,
+           CFGetTypeID(elemObj) == AXUIElementGetTypeID() {
+            return unsafeBitCast(elemObj, to: AXUIElement.self)
+        }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        var sysFocused: CFTypeRef?
+        if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &sysFocused) == .success,
+           let elemObj = sysFocused,
+           CFGetTypeID(elemObj) == AXUIElementGetTypeID() {
+            return unsafeBitCast(elemObj, to: AXUIElement.self)
+        }
+
+        return nil
+    }
+
+    private static let editableRoles: Set<String> = [
+        "AXTextArea",
+        "AXTextField",
+        "AXSearchField",
+        "AXComboBox"
+    ]
+
+    private static let nonTextRoles: Set<String> = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXSlider", "AXScrollBar",
+        "AXPopUpButton", "AXMenuButton", "AXStepper", "AXColorWell",
+        "AXDisclosureTriangle", "AXIncrementor", "AXTabGroup", "AXList",
+        "AXOutline", "AXTable", "AXMenu", "AXMenuItem", "AXToolbar",
+        "AXImage", "AXLink", "AXWindow", "AXApplication"
+    ]
+
+    private static func isSecureField(_ element: AXUIElement) -> Bool {
+        let role = readStringAttribute(kAXRoleAttribute as CFString, from: element) ?? ""
+        let subrole = readStringAttribute(kAXSubroleAttribute as CFString, from: element) ?? ""
+        return role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    }
+
+    /// Checks `element` and up to 2 ancestor levels (catches web/Electron contenteditable child nodes).
+    private static func isEditableTextInputOrAncestor(_ element: AXUIElement) -> Bool {
+        if isEditableTextInput(element) {
+            return true
+        }
+        var current = element
+        for _ in 0..<2 {
+            var parentVal: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentVal) == .success,
+                  let parentObj = parentVal,
+                  CFGetTypeID(parentObj) == AXUIElementGetTypeID() else {
+                break
+            }
+            let parent = unsafeBitCast(parentObj, to: AXUIElement.self)
+            if isSecureField(parent) { return false }
+            let role = readStringAttribute(kAXRoleAttribute as CFString, from: parent) ?? ""
+            if editableRoles.contains(role) {
+                return true
+            }
+            if let editable = readBoolAttribute("AXEditable" as CFString, from: parent), editable {
+                return true
+            }
+            current = parent
+        }
+        return false
+    }
+
+    private static func isEditableTextInput(_ element: AXUIElement) -> Bool {
+        let role = readStringAttribute(kAXRoleAttribute as CFString, from: element) ?? ""
+
+        // NEVER intercept password / secure text fields
+        if isSecureField(element) {
+            return false
+        }
+
+        if let enabled = readBoolAttribute(kAXEnabledAttribute as CFString, from: element), !enabled {
+            return false
+        }
+
+        if nonTextRoles.contains(role) {
+            return false
+        }
+
+        if editableRoles.contains(role) {
+            return true
+        }
+
+        if let editable = readBoolAttribute("AXEditable" as CFString, from: element), editable {
+            return true
+        }
+
+        var selectedTextSettable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &selectedTextSettable) == .success,
+           selectedTextSettable.boolValue {
+            return true
+        }
+
+        var valueSettable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &valueSettable) == .success,
+           valueSettable.boolValue {
+            var rangeVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeVal) == .success {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static func readStringAttribute(_ attr: CFString, from element: AXUIElement) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr, &value) == .success,
+              let str = value as? String else {
+            return nil
+        }
+        return str
+    }
+
+    private static func readBoolAttribute(_ attr: CFString, from element: AXUIElement) -> Bool? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr, &value) == .success else {
+            return nil
+        }
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber { return n.boolValue }
+        return nil
+    }
+
+    private static func readFocusedWindowTitle(from axApp: AXUIElement) -> String? {
+        var winVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winVal) == .success,
+              let winObj = winVal,
+              CFGetTypeID(winObj) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return readStringAttribute(kAXTitleAttribute as CFString, from: unsafeBitCast(winObj, to: AXUIElement.self))
+    }
+
+    private static func readElementOriginBucket(from element: AXUIElement) -> String {
+        var posVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posVal) == .success,
+              let posObj = posVal,
+              CFGetTypeID(posObj) == AXValueGetTypeID() else {
+            return "0,0"
+        }
+        var pt = CGPoint.zero
+        guard AXValueGetValue(unsafeBitCast(posObj, to: AXValue.self), .cgPoint, &pt) else {
+            return "0,0"
+        }
+        return "\(Int(pt.x / 32)),\(Int(pt.y / 32))"
+    }
+}

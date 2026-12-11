@@ -1,0 +1,131 @@
+import Cocoa
+import TransCore
+
+/// Menu bar icon with live ON/OFF status badge and quick-control menu.
+@MainActor
+public final class StatusBarController: NSObject {
+    private let statusItem: NSStatusItem
+    private let menu = NSMenu()
+
+    private let toggleModeItem = NSMenuItem(title: "翻译模式", action: #selector(toggleModeClicked), keyEquivalent: "")
+    private let insertOnlyItem = NSMenuItem(title: "仅填入聊天栏（等我手动发）", action: #selector(selectInsertOnly), keyEquivalent: "")
+    private let insertAndSendItem = NSMenuItem(title: "填入并自动发送", action: #selector(selectInsertAndSend), keyEquivalent: "")
+    private let permissionItem = NSMenuItem(title: "辅助功能权限", action: #selector(permissionClicked), keyEquivalent: "")
+    private let settingsItem = NSMenuItem(title: "偏好设置...", action: #selector(settingsClicked), keyEquivalent: ",")
+    private let quitItem = NSMenuItem(title: "退出 ChatTrans", action: #selector(quitClicked), keyEquivalent: "q")
+
+    private var configObserverID: UUID?
+
+    public var onToggleTranslationMode: (() -> Void)?
+    public var onOpenSettings: (() -> Void)?
+
+    public override init() {
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        super.init()
+        setupMenu()
+        refreshUI(config: ConfigStore.shared.config)
+
+        configObserverID = ConfigStore.shared.addObserver { [weak self] cfg in
+            Task { @MainActor [weak self] in
+                self?.refreshUI(config: cfg)
+            }
+        }
+    }
+
+    deinit {
+        if let id = configObserverID {
+            ConfigStore.shared.removeObserver(id)
+        }
+    }
+
+    private func setupMenu() {
+        menu.delegate = self
+
+        for item in [toggleModeItem, insertOnlyItem, insertAndSendItem, permissionItem, settingsItem, quitItem] {
+            item.target = self
+        }
+
+        menu.addItem(toggleModeItem)
+        menu.addItem(.separator())
+
+        let deliveryHeader = NSMenuItem(title: "确认上屏方式", action: nil, keyEquivalent: "")
+        deliveryHeader.isEnabled = false
+        menu.addItem(deliveryHeader)
+        menu.addItem(insertOnlyItem)
+        menu.addItem(insertAndSendItem)
+
+        menu.addItem(.separator())
+        menu.addItem(permissionItem)
+        menu.addItem(settingsItem)
+        menu.addItem(.separator())
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    private func refreshUI(config: AppConfig) {
+        let enabled = config.isTranslationModeEnabled
+
+        if let button = statusItem.button {
+            let symbolName = enabled ? "character.bubble.fill" : "character.bubble"
+            if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ChatTrans") {
+                symbol.isTemplate = true
+                button.image = symbol
+            }
+            button.imagePosition = .imageLeading
+            button.title = enabled ? " EN" : ""
+            button.alphaValue = enabled ? 1.0 : 0.6
+            button.toolTip = enabled
+                ? "ChatTrans 翻译模式已开启（开始打字时弹出，\(config.triggerHotkey.displayString) 关闭）"
+                : "ChatTrans 翻译模式已关闭（正常输入法，\(config.triggerHotkey.displayString) 开启）"
+        }
+
+        toggleModeItem.title = enabled
+            ? "翻译模式：已开启（\(config.triggerHotkey.displayString) 关闭）"
+            : "翻译模式：已关闭（\(config.triggerHotkey.displayString) 开启）"
+        toggleModeItem.state = enabled ? .on : .off
+
+        insertOnlyItem.state = (config.deliveryMode == .insertOnly) ? .on : .off
+        insertAndSendItem.state = (config.deliveryMode == .insertAndSend) ? .on : .off
+
+        if AccessibilityPermission.isTrusted {
+            permissionItem.title = "辅助功能权限：已开启 ✓"
+        } else {
+            permissionItem.title = "开启辅助功能权限..."
+        }
+    }
+
+    @objc private func toggleModeClicked() {
+        onToggleTranslationMode?()
+    }
+
+    @objc private func selectInsertOnly() {
+        ConfigStore.shared.update { $0.deliveryMode = .insertOnly }
+    }
+
+    @objc private func selectInsertAndSend() {
+        ConfigStore.shared.update { $0.deliveryMode = .insertAndSend }
+    }
+
+    @objc private func permissionClicked() {
+        if AccessibilityPermission.isTrusted {
+            AccessibilityPermission.openAccessibilitySettings()
+        } else {
+            AccessibilityPermission.requestPrompt()
+        }
+    }
+
+    @objc private func settingsClicked() {
+        onOpenSettings?()
+    }
+
+    @objc private func quitClicked() {
+        NSApp.terminate(nil)
+    }
+}
+
+extension StatusBarController: NSMenuDelegate {
+    public func menuWillOpen(_ menu: NSMenu) {
+        refreshUI(config: ConfigStore.shared.config)
+    }
+}
