@@ -39,7 +39,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
     private let resultScrollView = NSScrollView()
     private let resultTextView = NSTextView()
     private let fixKeyButton = NSButton(title: "前往设置配置翻译密钥", target: nil, action: nil)
-    private let resultFooterHint = NSTextField(labelWithString: "⌘C 复制译文 · 关闭窗口后仍在菜单栏后台运行")
+    private let resultFooterHint = NSTextField(labelWithString: "⌘C 复制译文 · Esc 关闭窗口 · 关闭后仍在菜单栏运行")
 
     private let sourceLanguages: [DeepLLanguage] = DeepLLanguage.allCases
     private let targetLanguages: [DeepLLanguage] = DeepLLanguage.targetLanguages
@@ -53,6 +53,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
     private var translationTask: Task<Void, Never>?
     private var requestGeneration: UInt64 = 0
     private var configObserverID: UUID?
+    private var previousApp: NSRunningApplication?
 
     public var onToggleTranslationMode: (() -> Void)?
     public var onToggleSelectionTranslate: (() -> Void)?
@@ -77,19 +78,48 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         window?.isKeyWindow == true
     }
 
+    public var isVisible: Bool {
+        window?.isVisible == true
+    }
+
+    /// Prevents floating panels on another Space from yanking macOS back to this window's Space on `NSApp.activate`.
+    public func hideIfNotOnActiveSpace() {
+        guard let win = window, win.isVisible, !win.isOnActiveSpace else { return }
+        win.orderOut(nil)
+    }
+
+    /// Pop up the main translator window to the very front on the active Space and focus the input box.
     public func show() {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            previousApp = front
+        }
         if window == nil {
             buildWindow()
         }
         applyConfig(ConfigStore.shared.config)
+        guard let win = window else { return }
+        if win.isMiniaturized {
+            win.deminiaturize(nil)
+        }
+        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        win.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
-        window?.makeFirstResponder(sourceTextView)
+        win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(sourceTextView)
         DispatchQueue.main.async { [weak self] in
-            guard let self, let win = self.window else { return }
+            guard let self, let win = self.window, win.isVisible else { return }
             NSApp.activate(ignoringOtherApps: true)
+            win.orderFrontRegardless()
             win.makeKeyAndOrderFront(nil)
             win.makeFirstResponder(self.sourceTextView)
+        }
+    }
+
+    public func closeWindow(restorePreviousApp: Bool = false) {
+        window?.orderOut(nil)
+        if restorePreviousApp, let app = previousApp, !app.isTerminated {
+            TextInjector.activateApp(app)
         }
     }
 
@@ -106,10 +136,14 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         win.minSize = NSSize(width: 580, height: 340)
         win.center()
         win.isReleasedWhenClosed = false
+        win.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         win.delegate = self
 
+        win.onEscapePressed = { [weak self] in
+            self?.closeWindow(restorePreviousApp: true)
+        }
         win.onRetranslateShortcut = { [weak self] in
-            self?.performTranslation(bypassCache: false)
+            self?.performTranslation(bypassCache: true)
         }
         win.onClearShortcut = { [weak self] in
             self?.clearAll()
@@ -123,7 +157,8 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
                self.sourceTextView.selectedRange().length > 0 {
                 return false
             }
-            if self.resultTextView.selectedRange().length > 0 {
+            if self.window?.firstResponder === self.resultTextView,
+               self.resultTextView.selectedRange().length > 0 {
                 return false
             }
             guard !self.currentTranslatedText.isEmpty else { return false }
@@ -303,8 +338,9 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         sourceCard.addSubview(charCountLabel)
         sourceCard.addSubview(clearButton)
         sourceCard.addSubview(sourceTopDiv)
-        sourceCard.addSubview(sourceScrollView)
+        // Add placeholder behind transparent scrollView so clicking empty input always focuses sourceTextView!
         sourceCard.addSubview(sourcePlaceholderLabel)
+        sourceCard.addSubview(sourceScrollView)
         sourceCard.addSubview(sourceBotDiv)
         sourceCard.addSubview(sourceFooterHint)
         sourceCard.addSubview(translateButton)
@@ -516,8 +552,10 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         sourceTextView.onTextChanged = { [weak self] text in
             self?.updateSourceMetadata(text)
         }
-        // Pressing Escape in main window clears selection or leaves window open cleanly
-        sourceTextView.onEscapePressed = nil
+        // Pressing Escape (when IME is not composing) closes the main translator window cleanly
+        sourceTextView.onEscapePressed = { [weak self] in
+            self?.closeWindow(restorePreviousApp: true)
+        }
     }
 
     private func syncLanguagePopups() {
@@ -569,6 +607,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
             requestGeneration &+= 1
             spinner.stopAnimation(nil)
             currentTranslatedText = ""
+            lastDetectedLanguage = nil
             resultTextView.string = ""
             metaLabel.stringValue = ""
             detectedLabel.stringValue = ""
@@ -579,6 +618,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         requestGeneration &+= 1
         let gen = requestGeneration
         currentTranslatedText = ""
+        lastDetectedLanguage = nil
         copyButton.title = "复制译文"
         fixKeyButton.isHidden = true
         metaLabel.stringValue = ""
@@ -657,6 +697,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         sourceTextView.string = ""
         resultTextView.string = ""
         currentTranslatedText = ""
+        lastDetectedLanguage = nil
         metaLabel.stringValue = ""
         detectedLabel.stringValue = ""
         updateSourceMetadata("")
@@ -702,14 +743,23 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
             ? (lastDetectedLanguage ?? (selectedTarget == .zhHans ? .en : .zhHans))
             : selectedSource
 
-        selectedSource = selectedTarget
-        selectedTarget = (currentEffectiveSource == .auto) ? .zhHans : currentEffectiveSource
+        let nextSource = selectedTarget
+        var nextTarget = (currentEffectiveSource == .auto) ? .zhHans : currentEffectiveSource
+        if nextTarget == nextSource {
+            nextTarget = (nextSource == .zhHans) ? .en : .zhHans
+        }
+
+        selectedSource = nextSource
+        selectedTarget = nextTarget
+        lastDetectedLanguage = nil
         syncLanguagePopups()
 
         if !currentTranslatedText.isEmpty {
             sourceTextView.string = currentTranslatedText
             updateSourceMetadata(currentTranslatedText)
             sourceTextView.setSelectedRange(NSRange(location: (currentTranslatedText as NSString).length, length: 0))
+            performTranslation(bypassCache: false)
+        } else if !sourceTextView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             performTranslation(bypassCache: false)
         }
         window?.makeFirstResponder(sourceTextView)
@@ -767,15 +817,32 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
 }
 
 final class MainTranslatorWindow: NSWindow {
+    var onEscapePressed: (() -> Void)?
     var onRetranslateShortcut: (() -> Void)?
     var onClearShortcut: (() -> Void)?
     var onCycleEngineShortcut: (() -> Void)?
     var onCopyResultShortcut: (() -> Bool)?
 
+    private var isComposingIME: Bool {
+        (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        guard !isComposingIME else { return }
+        onEscapePressed?()
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let keyCode = Int(event.keyCode)
 
+        if keyCode == kVK_Escape && mods.isEmpty {
+            if isComposingIME {
+                return false
+            }
+            onEscapePressed?()
+            return true
+        }
         if mods == [.command], (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter) {
             onRetranslateShortcut?()
             return true

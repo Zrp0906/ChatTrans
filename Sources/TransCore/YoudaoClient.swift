@@ -31,16 +31,50 @@ public struct YoudaoClient: Sendable {
         self.http = http
     }
 
-    /// Official Youdao v3 input truncation (UTF-16 code-unit length matching Youdao's Java/JS backend):
+    /// Official Youdao v3 input truncation (UTF-16 code-unit length matching Youdao's Java backend):
     /// if utf16.count <= 20: input = q
-    /// if utf16.count > 20: input = first 10 UTF-16 code units + String(utf16.count) + last 10 UTF-16 code units
+    /// if utf16.count > 20: input = first 10 UTF-16 code units + String(utf16.count) + last 10 UTF-16 code units.
+    /// Any unpaired UTF-16 surrogate split at the boundary becomes "?" to match Java `StandardCharsets.UTF_8`.
     public static func truncateInput(_ text: String) -> String {
         let units = Array(text.utf16)
         let len = units.count
         guard len > 20 else { return text }
-        let head = String(decoding: units.prefix(10), as: UTF16.self)
-        let tail = String(decoding: units.suffix(10), as: UTF16.self)
+        let head = decodeUTF16MatchingJavaUTF8(units.prefix(10))
+        let tail = decodeUTF16MatchingJavaUTF8(units.suffix(10))
         return "\(head)\(len)\(tail)"
+    }
+
+    private static func decodeUTF16MatchingJavaUTF8(_ slice: ArraySlice<UInt16>) -> String {
+        var result = ""
+        result.reserveCapacity(slice.count)
+        var i = slice.startIndex
+        while i < slice.endIndex {
+            let u = slice[i]
+            if (0xD800...0xDBFF).contains(u) {
+                let nextIdx = slice.index(after: i)
+                if nextIdx < slice.endIndex,
+                   (0xDC00...0xDFFF).contains(slice[nextIdx]) {
+                    let hi = UInt32(u - 0xD800)
+                    let lo = UInt32(slice[nextIdx] - 0xDC00)
+                    if let scalar = UnicodeScalar(0x10000 + (hi << 10) + lo) {
+                        result.unicodeScalars.append(scalar)
+                    } else {
+                        result.append("?")
+                    }
+                    i = slice.index(after: nextIdx)
+                    continue
+                }
+                result.append("?")
+            } else if (0xDC00...0xDFFF).contains(u) {
+                result.append("?")
+            } else if let scalar = UnicodeScalar(u) {
+                result.unicodeScalars.append(scalar)
+            } else {
+                result.append("?")
+            }
+            i = slice.index(after: i)
+        }
+        return result
     }
 
     public static func sha256Hex(_ input: String) -> String {

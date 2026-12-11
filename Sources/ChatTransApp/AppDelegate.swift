@@ -46,6 +46,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onSelectionHotkeyChanged: { [weak self] newHotkey in
                 self?.registerSelectionHotkey(newHotkey) ?? false
+            },
+            onMainWindowHotkeyChanged: { [weak self] newHotkey in
+                self?.registerMainWindowHotkey(newHotkey) ?? false
             }
         )
         self.settingsController = settings
@@ -76,29 +79,41 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             let stagingVisible = self.stagingController?.isVisible == true
+            let stagingInjecting = self.stagingController?.isInjecting == true
             let selectionVisible = self.selectionPopupController?.isVisible == true
             let settingsKey = self.settingsController?.isKeyWindow == true
             let mainKey = self.mainWindowController?.isKeyWindow == true
-            let shouldArm = (info != nil) && !stagingVisible && !selectionVisible && !settingsKey && !mainKey
+            let shouldArm = (info != nil) && !stagingVisible && !stagingInjecting && !selectionVisible && !settingsKey && !mainKey
             self.typingTap?.setArmed(shouldArm)
         }
 
         // First letter typed in a focused chat box -> pop up staging bar using cached anchor (zero Main Thread AX IPC!)
         tap.onTypingStarted = { [weak self] in
             guard let self else { return }
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            let isOwnAppFrontmost = frontApp?.bundleIdentifier == Bundle.main.bundleIdentifier
+            if isOwnAppFrontmost ||
+               self.settingsController?.isKeyWindow == true ||
+               self.mainWindowController?.isKeyWindow == true {
+                // Disarm and replay swallowed keys cleanly into our own focused window instead of dropping them!
+                self.typingTap?.setArmed(false)
+                self.typingTap?.flushAndReplayBufferedKeys()
+                return
+            }
             guard ConfigStore.shared.config.isTranslationModeEnabled,
-                  self.settingsController?.isKeyWindow != true,
-                  self.mainWindowController?.isKeyWindow != true else {
+                  self.stagingController?.isInjecting != true else {
                 self.typingTap?.cancelHandoff()
                 return
             }
 
             let cachedInput = self.focusMonitor?.currentInput
-            let targetApp = cachedInput?.app ?? NSWorkspace.shared.frontmostApplication
-            let anchor = cachedInput?.anchor ?? CaretLocator.Anchor(
+            let cachedMatchesFront = (cachedInput != nil) && (cachedInput?.app.processIdentifier == frontApp?.processIdentifier)
+            let targetApp = cachedMatchesFront ? cachedInput?.app : frontApp
+            let anchor = (cachedMatchesFront ? cachedInput?.anchor : nil) ?? CaretLocator.Anchor(
                 rect: NSRect(x: NSEvent.mouseLocation.x - 20, y: NSEvent.mouseLocation.y - 10, width: 40, height: 24),
                 source: .mouseFallback
             )
+            self.mainWindowController?.hideIfNotOnActiveSpace()
             self.selectionPopupController?.dismiss(restorePreviousApp: false)
             self.stagingController?.presentForTyping(targetApp: targetApp, anchor: anchor)
         }
@@ -120,7 +135,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 cfg.isSelectionTranslateEnabled &&
                 cfg.enableEnterToTranslateSelection &&
                 self.stagingController?.isVisible != true &&
-                self.settingsController?.isKeyWindow != true
+                self.stagingController?.isInjecting != true &&
+                self.selectionPopupController?.isVisible != true &&
+                self.settingsController?.isKeyWindow != true &&
+                self.mainWindowController?.isKeyWindow != true
             if allow && self.typingTap?.isRunning == false && AccessibilityPermission.isTrusted {
                 _ = self.typingTap?.start()
             }
@@ -140,7 +158,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             if isVisible {
                 self.typingTap?.setArmed(false)
                 self.typingTap?.setSelectionEnterArmed(false)
-            } else {
+            } else if self.stagingController?.isInjecting != true {
                 self.focusMonitor?.scheduleDebouncedEvaluation(delay: 0.08)
             }
         }
@@ -204,12 +222,39 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Register both global hotkeys
-        if !registerTriggerHotkey(cfg.triggerHotkey) {
-            _ = registerTriggerHotkey(.defaultTrigger)
+        // Register all three global hotkeys and persist any fallback so UI stays synced
+        var activeTrigger = cfg.triggerHotkey
+        if !registerTriggerHotkey(activeTrigger) {
+            if HotkeySpec.defaultTrigger != cfg.selectionHotkey &&
+               HotkeySpec.defaultTrigger != cfg.mainWindowHotkey &&
+               registerTriggerHotkey(.defaultTrigger) {
+                activeTrigger = .defaultTrigger
+            }
         }
-        if !registerSelectionHotkey(cfg.selectionHotkey) {
-            _ = registerSelectionHotkey(.defaultSelectionHotkey)
+        var activeSelection = cfg.selectionHotkey
+        if !registerSelectionHotkey(activeSelection) {
+            if HotkeySpec.defaultSelectionHotkey != activeTrigger &&
+               HotkeySpec.defaultSelectionHotkey != cfg.mainWindowHotkey &&
+               registerSelectionHotkey(.defaultSelectionHotkey) {
+                activeSelection = .defaultSelectionHotkey
+            }
+        }
+        var activeMainWindow = cfg.mainWindowHotkey
+        if !registerMainWindowHotkey(activeMainWindow) {
+            if HotkeySpec.defaultMainWindowHotkey != activeTrigger &&
+               HotkeySpec.defaultMainWindowHotkey != activeSelection &&
+               registerMainWindowHotkey(.defaultMainWindowHotkey) {
+                activeMainWindow = .defaultMainWindowHotkey
+            }
+        }
+        if activeTrigger != cfg.triggerHotkey ||
+           activeSelection != cfg.selectionHotkey ||
+           activeMainWindow != cfg.mainWindowHotkey {
+            ConfigStore.shared.update {
+                $0.triggerHotkey = activeTrigger
+                $0.selectionHotkey = activeSelection
+                $0.mainWindowHotkey = activeMainWindow
+            }
         }
 
         syncMonitorsWithConfig(cfg)
@@ -292,6 +337,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let text = await SelectionReader.readSelectedText(), !text.isEmpty else {
                 return
             }
+            self.mainWindowController?.hideIfNotOnActiveSpace()
             self.selectionPopupController?.showAndTranslate(
                 text: text,
                 near: mouseLocation,
@@ -314,6 +360,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         HotkeyManager.shared.register(spec, for: .selectionTranslate) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.triggerSelectionTranslation()
+            }
+        }
+    }
+
+    @discardableResult
+    private func registerMainWindowHotkey(_ spec: HotkeySpec) -> Bool {
+        HotkeyManager.shared.register(spec, for: .mainWindow) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.mainWindowController?.show()
             }
         }
     }

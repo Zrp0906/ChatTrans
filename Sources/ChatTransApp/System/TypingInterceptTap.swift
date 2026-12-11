@@ -10,7 +10,8 @@ import Cocoa
 ///   from the Main Thread so UI/AX work can NEVER stall macOS keyboard, Space switching, or mouse clicks.
 /// - Zero I/O, zero AX calls, and zero blocking inside the tap callback (< 0.02ms).
 /// - Self-expiring 350ms handoff deadline checked inside the tap thread so handoff can NEVER get stuck.
-/// - Circuit-breaker on `.tapDisabledByTimeout` prevents infinite re-enable loops.
+/// - Circuit-breaker on `.tapDisabledByTimeout` stops cleanly and marks `_isRunning = false` so recovery is automatic.
+/// - Uses weak context wrapper so `deinit` can never use-after-free in the C callback.
 /// - Uses `.privateState` CGEventSource so global hardware modifier flags can NEVER stick.
 public final class TypingInterceptTap: @unchecked Sendable {
     /// Marker placed on our own synthetic CGEvents so this tap never re-intercepts them.
@@ -37,10 +38,25 @@ public final class TypingInterceptTap: @unchecked Sendable {
         let flags: CGEventFlags
     }
 
+    private final class TapCallbackContext {
+        weak var owner: TypingInterceptTap?
+        init(_ owner: TypingInterceptTap) { self.owner = owner }
+    }
+
+    private final class StartResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _started = false
+        var started: Bool {
+            get { lock.lock(); defer { lock.unlock() }; return _started }
+            set { lock.lock(); _started = newValue; lock.unlock() }
+        }
+    }
+
     private let lock = NSLock()
     private var _isArmed = false
     private var _isSelectionEnterArmed = false
     private var _isHandingOff = false
+    private var _handoffGeneration: UInt64 = 0
     private var _handoffDeadline: CFAbsoluteTime = 0
     private var _bufferedKeys: [BufferedKey] = []
     private var _swallowedKeyCodes: Set<CGKeyCode> = []
@@ -53,6 +69,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var _isRunning = false
+    private var _stopRequested = false
 
     /// Invoked on MainActor on the very first typing keystroke to open & focus the staging bar.
     public var onTypingStarted: (@MainActor () -> Void)?
@@ -71,6 +88,12 @@ public final class TypingInterceptTap: @unchecked Sendable {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
         return _isRunning
+    }
+
+    public var isHandingOff: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isHandingOff
     }
 
     /// Arm or disarm typing interception (fast thread-safe toggle called from MainActor/background).
@@ -102,21 +125,24 @@ public final class TypingInterceptTap: @unchecked Sendable {
             lifecycleLock.unlock()
             return true
         }
+        _stopRequested = false
         lifecycleLock.unlock()
 
         guard AccessibilityPermission.isTrusted else { return false }
 
         let readySemaphore = DispatchSemaphore(value: 0)
-        var startedOK = false
+        let resultBox = StartResultBox()
 
         let thread = Thread { [weak self] in
             guard let self else {
                 readySemaphore.signal()
                 return
             }
+
             let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue) |
                        (CGEventMask(1) << CGEventType.keyUp.rawValue)
-            let userInfo = Unmanaged.passUnretained(self).toOpaque()
+            let context = TapCallbackContext(self)
+            let userInfo = Unmanaged.passRetained(context).toOpaque()
 
             guard let tap = CGEvent.tapCreate(
                 tap: .cgSessionEventTap,
@@ -127,11 +153,15 @@ public final class TypingInterceptTap: @unchecked Sendable {
                     guard let refcon else {
                         return Unmanaged.passUnretained(event)
                     }
-                    let instance = Unmanaged<TypingInterceptTap>.fromOpaque(refcon).takeUnretainedValue()
-                    return instance.handleEvent(type: type, event: event)
+                    let ctx = Unmanaged<TapCallbackContext>.fromOpaque(refcon).takeUnretainedValue()
+                    guard let owner = ctx.owner else {
+                        return Unmanaged.passUnretained(event)
+                    }
+                    return owner.handleEvent(type: type, event: event)
                 },
                 userInfo: userInfo
             ) else {
+                Unmanaged<TapCallbackContext>.fromOpaque(userInfo).release()
                 readySemaphore.signal()
                 return
             }
@@ -139,24 +169,38 @@ public final class TypingInterceptTap: @unchecked Sendable {
             let rl = CFRunLoopGetCurrent()
             let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
             CFRunLoopAddSource(rl, source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
 
             self.lifecycleLock.lock()
+            if self._stopRequested {
+                self.lifecycleLock.unlock()
+                CFRunLoopRemoveSource(rl, source, .commonModes)
+                CFMachPortInvalidate(tap)
+                Unmanaged<TapCallbackContext>.fromOpaque(userInfo).release()
+                readySemaphore.signal()
+                return
+            }
             self.eventTap = tap
             self.runLoopSource = source
             self.tapRunLoop = rl
             self._isRunning = true
             self.lifecycleLock.unlock()
 
-            startedOK = true
-            readySemaphore.signal()
+            CGEvent.tapEnable(tap: tap, enable: true)
+
+            // Signal readiness from inside CFRunLoopRun() so stop() can never race ahead of CFRunLoopRun()!
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+                resultBox.started = true
+                readySemaphore.signal()
+            }
+            CFRunLoopWakeUp(rl)
 
             CFRunLoopRun()
 
-            // Cleanup on thread exit
+            // Cleanup on thread exit: invalidate mach port BEFORE releasing callback context!
             CGEvent.tapEnable(tap: tap, enable: false)
             CFRunLoopRemoveSource(rl, source, .commonModes)
             CFMachPortInvalidate(tap)
+            Unmanaged<TapCallbackContext>.fromOpaque(userInfo).release()
 
             self.lifecycleLock.lock()
             if self.eventTap === tap {
@@ -178,7 +222,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
 
         thread.start()
         _ = readySemaphore.wait(timeout: .now() + 0.5)
-        return startedOK
+        return resultBox.started
     }
 
     public func stop() {
@@ -186,6 +230,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
         _isArmed = false
         _isSelectionEnterArmed = false
         _isHandingOff = false
+        _handoffGeneration &+= 1
         _handoffDeadline = 0
         _bufferedKeys.removeAll()
         _swallowedKeyCodes.removeAll()
@@ -193,6 +238,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
         lock.unlock()
 
         lifecycleLock.lock()
+        _stopRequested = true
         let tap = eventTap
         let rl = tapRunLoop
         _isRunning = false
@@ -203,6 +249,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
         }
         if let rl {
             CFRunLoopStop(rl)
+            CFRunLoopWakeUp(rl)
         }
     }
 
@@ -239,6 +286,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
     public func cancelHandoff() {
         lock.lock()
         _isHandingOff = false
+        _handoffGeneration &+= 1
         _handoffDeadline = 0
         _bufferedKeys.removeAll()
         _swallowedKeyCodes.removeAll()
@@ -252,23 +300,37 @@ public final class TypingInterceptTap: @unchecked Sendable {
             let now = CFAbsoluteTimeGetCurrent()
             lock.lock()
             _isHandingOff = false
+            _handoffGeneration &+= 1
             _handoffDeadline = 0
             _bufferedKeys.removeAll()
             _swallowedKeyCodes.removeAll()
-            _recentTimeoutTimestamps = _recentTimeoutTimestamps.filter { now - $0 < 10.0 }
-            _recentTimeoutTimestamps.append(now)
-            let tooManyTimeouts = _recentTimeoutTimestamps.count >= 3
+
+            var tooManyTimeouts = false
+            if type == .tapDisabledByTimeout {
+                _recentTimeoutTimestamps = _recentTimeoutTimestamps.filter { now - $0 < 10.0 }
+                _recentTimeoutTimestamps.append(now)
+                tooManyTimeouts = _recentTimeoutTimestamps.count >= 3
+            }
             lock.unlock()
 
-            // Circuit breaker: never re-enable in an infinite loop if macOS repeatedly timed out the tap
-            if !tooManyTimeouts, type == .tapDisabledByTimeout {
-                lifecycleLock.lock()
-                let tap = eventTap
-                let running = _isRunning
+            lifecycleLock.lock()
+            let tap = eventTap
+            let rl = tapRunLoop
+            let running = _isRunning && !_stopRequested
+            if running && (tooManyTimeouts || type == .tapDisabledByUserInput) {
+                // Stop cleanly and mark not-running so AppDelegate can automatically recover on next focus event
+                _isRunning = false
                 lifecycleLock.unlock()
-                if running, let tap {
-                    CGEvent.tapEnable(tap: tap, enable: true)
+                if let rl {
+                    CFRunLoopStop(rl)
                 }
+                return Unmanaged.passUnretained(event)
+            }
+            lifecycleLock.unlock()
+
+            // Re-enable once on transient timeout
+            if running, !tooManyTimeouts, type == .tapDisabledByTimeout, let tap {
+                CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
         }
@@ -336,6 +398,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
             _isSelectionEnterArmed = false
             if rawKeyCode == Int64(kVK_Escape) && _isHandingOff {
                 _isHandingOff = false
+                _handoffGeneration &+= 1
                 _handoffDeadline = 0
                 _bufferedKeys.removeAll()
                 _swallowedKeyCodes.removeAll()
@@ -358,6 +421,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
         if _isHandingOff && now > _handoffDeadline {
             // Self-expiring safety watchdog inside the tap thread itself
             _isHandingOff = false
+            _handoffGeneration &+= 1
             _handoffDeadline = 0
             _bufferedKeys.removeAll()
             _swallowedKeyCodes.removeAll()
@@ -377,6 +441,7 @@ public final class TypingInterceptTap: @unchecked Sendable {
                 return Unmanaged.passUnretained(event)
             }
             _isHandingOff = false
+            _handoffGeneration &+= 1
             _bufferedKeys.removeAll()
             _swallowedKeyCodes.removeAll()
             lock.unlock()
@@ -391,13 +456,20 @@ public final class TypingInterceptTap: @unchecked Sendable {
 
         // First typing keystroke! Swallow it, set self-expiring 350ms handoff window, and summon staging bar.
         _isHandingOff = true
+        _handoffGeneration &+= 1
+        let gen = _handoffGeneration
         _handoffDeadline = now + 0.35
         _bufferedKeys = [BufferedKey(keyCode: keyCode, flags: shiftOnly)]
         _swallowedKeyCodes.insert(keyCode)
         lock.unlock()
 
         Task { @MainActor [weak self] in
-            self?.onTypingStarted?()
+            guard let self else { return }
+            let stillActive = self.lock.withLock {
+                self._isHandingOff && self._handoffGeneration == gen
+            }
+            guard stillActive else { return }
+            self.onTypingStarted?()
         }
         return nil
     }

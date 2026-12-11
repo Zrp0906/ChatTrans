@@ -94,6 +94,10 @@ struct PhraseCacheTests {
         #expect(reader.config.stagingSourceLanguage == .zhHans)
         #expect(reader.config.stagingTargetLanguage == .ja)
         #expect(HotkeySpec.defaultTrigger.displayString == "⌥Space")
+        #expect(HotkeySpec.defaultMainWindowHotkey.displayString == "⌥T")
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        let perms = attrs[.posixPermissions] as? Int
+        #expect(perms == 0o600)
     }
 
     @Test("ConfigStore stays backwards compatible with older config files")
@@ -104,6 +108,7 @@ struct PhraseCacheTests {
         #expect(decoded.isTranslationModeEnabled == true)
         #expect(decoded.stagingSourceLanguage == .zhHans)
         #expect(decoded.stagingTargetLanguage == .en)
+        #expect(decoded.mainWindowHotkey == .defaultMainWindowHotkey)
     }
 
     @Test("ConfigStore.update skips observer broadcast when config did not change")

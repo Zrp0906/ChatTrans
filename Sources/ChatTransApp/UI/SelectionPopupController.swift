@@ -45,6 +45,8 @@ final class PopupSourceTextView: NSTextView {
         textColor = .labelColor
         insertionPointColor = .controlAccentColor
         textContainerInset = NSSize(width: 4, height: 6)
+        minSize = NSSize(width: 0, height: 0)
+        maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         isVerticallyResizable = true
         isHorizontallyResizable = false
         autoresizingMask = [.width]
@@ -114,7 +116,12 @@ final class SelectionPopupPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    private var isComposingIME: Bool {
+        (firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+    }
+
     override func cancelOperation(_ sender: Any?) {
+        guard !isComposingIME else { return }
         onEscapePressed?()
     }
 
@@ -123,6 +130,9 @@ final class SelectionPopupPanel: NSPanel {
         let keyCode = Int(event.keyCode)
 
         if keyCode == kVK_Escape && mods.isEmpty {
+            if isComposingIME {
+                return false
+            }
             onEscapePressed?()
             return true
         }
@@ -203,6 +213,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
 
     private var isPinned = false
     private var isOpeningPopupMenu = false
+    private var popupCloseTask: Task<Void, Never>?
     private var currentTranslatedText = ""
     private var translationTask: Task<Void, Never>?
     private var requestGeneration: UInt64 = 0
@@ -297,11 +308,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         }
 
         if restorePreviousApp, let app = previousApp, !app.isTerminated {
-            if #available(macOS 14.0, *) {
-                app.activate()
-            } else {
-                app.activate(options: [.activateIgnoringOtherApps])
-            }
+            TextInjector.activateApp(app)
         }
     }
 
@@ -427,19 +434,20 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
             self?.dismiss(restorePreviousApp: true)
         }
         panel.onRetranslateShortcut = { [weak self] in
-            self?.performTranslation(bypassCache: false)
+            self?.performTranslation(bypassCache: true)
         }
         panel.onCycleEngineShortcut = { [weak self] in
             self?.cycleEngine()
         }
         panel.onCopyShortcut = { [weak self] in
             guard let self else { return false }
-            // Preserve normal Cmd+C if user explicitly highlighted text in either box
+            // Preserve normal Cmd+C if user explicitly highlighted text in the focused box
             if self.panel.firstResponder === self.sourceTextView,
                self.sourceTextView.selectedRange().length > 0 {
                 return false
             }
-            if self.resultTextView.selectedRange().length > 0 {
+            if self.panel.firstResponder === self.resultTextView,
+               self.resultTextView.selectedRange().length > 0 {
                 return false
             }
             guard !self.currentTranslatedText.isEmpty else { return false }
@@ -814,12 +822,16 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
     // MARK: - Actions
 
     @objc private func popupMenuWillOpen() {
+        popupCloseTask?.cancel()
+        popupCloseTask = nil
         isOpeningPopupMenu = true
     }
 
     @objc private func popupMenuDidClose() {
-        Task { @MainActor [weak self] in
+        popupCloseTask?.cancel()
+        popupCloseTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
             self?.isOpeningPopupMenu = false
         }
     }
@@ -846,10 +858,14 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
             : selectedSource
 
         let nextSource = selectedTarget
-        let nextTarget = (currentEffectiveSource == .auto) ? .zhHans : currentEffectiveSource
+        var nextTarget = (currentEffectiveSource == .auto) ? .zhHans : currentEffectiveSource
+        if nextTarget == nextSource {
+            nextTarget = (nextSource == .zhHans) ? .en : .zhHans
+        }
 
         selectedSource = nextSource
         selectedTarget = nextTarget
+        lastDetectedLanguage = nil
         syncLanguagePopups()
 
         // If we already have translated text, swap it into the source box so the user can reverse-check or continue!

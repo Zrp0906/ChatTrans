@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ChatTrans Selection</title>
+    <link rel="stylesheet" href="/src/shared/styles.css" />
+  </head>
+  <body class="window-floating">
+    <div id="selection-card" class="floating-panel selection-panel">
+      <div class="floating-header" data-tauri-drag-region>
+        <div class="header-left">
+          <select id="sel-source" class="pill-select compact" title="源语言"></select>
+          <button id="sel-swap" class="icon-btn compact" title="互换语言">⇄</button>
+          <select id="sel-target" class="pill-select compact accent" title="目标语言"></select>
+        </div>
+        <div class="header-right">
+          <button id="sel-pin" class="icon-btn compact" title="钉住浮窗（点外部不关闭）">📌</button>
+          <button id="sel-close" class="icon-btn compact" title="关闭 (Esc)">✕</button>
+        </div>
+      </div>
+
+      <div class="sel-source-box">
+        <textarea
+          id="sel-input"
+          class="sel-textarea"
+          rows="2"
+          placeholder="可编辑原文，按 Enter 重新翻译..."
+          spellcheck="false"
+        ></textarea>
+      </div>
+
+      <div class="sel-action-bar">
+        <div class="header-left">
+          <select id="sel-engine" class="pill-select compact" title="切换引擎 (Ctrl+E)"></select>
+          <span id="sel-status" class="muted truncate"></span>
+          <span id="sel-meta" class="muted mono"></span>
+          <span id="sel-spinner" class="spinner hidden"></span>
+        </div>
+        <div class="header-right">
+          <button id="sel-translate" class="pill-btn compact" title="重新翻译 (Enter / Ctrl+R)">翻译</button>
+          <button id="sel-copy" class="pill-btn compact" title="复制译文 (Ctrl+C)">复制</button>
+        </div>
+      </div>
+
+      <div class="sel-result-section">
+        <div class="accent-line" id="sel-accent-line"></div>
+        <div class="sel-result-body">
+          <div id="sel-result-text" class="sel-result-text"></div>
+          <div id="sel-result-dict" class="result-dict hidden"></div>
+          <button id="sel-fix-key" class="pill-btn compact hidden">去配置密钥</button>
+        </div>
+      </div>
+
+      <div class="floating-footer">
+        <span class="hint">Enter 重译 · Ctrl+E 切引擎 · Ctrl+C 复制译文 · Esc 关闭</span>
+      </div>
+    </div>
+    <script type="module" src="/src/selection.ts"></script>
+  </body>
+</html>

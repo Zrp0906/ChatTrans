@@ -75,12 +75,16 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
     private var stateMachine = StagingStateMachine()
     private var translationTask: Task<Void, Never>?
     private var requestGeneration: UInt64 = 0
+    private var sessionGeneration: UInt64 = 0
     private var emptyDismissTask: Task<Void, Never>?
+    private var handoffTimeoutTask: Task<Void, Never>?
+    private var keyReplayTask: Task<Void, Never>?
+    private var popupCloseTask: Task<Void, Never>?
 
     private var previousApp: NSRunningApplication?
     private var hasReceivedContentInSession = false
     private var needsInitialKeyReplay = false
-    private var isInjecting = false
+    public private(set) var isInjecting = false
     private var isOpeningSettings = false
     private var isOpeningPopupMenu = false
     private var configObserverID: UUID?
@@ -136,6 +140,12 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         translationTask = nil
         emptyDismissTask?.cancel()
         emptyDismissTask = nil
+        handoffTimeoutTask?.cancel()
+        handoffTimeoutTask = nil
+        keyReplayTask?.cancel()
+        keyReplayTask = nil
+        sessionGeneration &+= 1
+        let sessionGen = sessionGeneration
 
         stateMachine.reset()
         textView.string = ""
@@ -160,17 +170,22 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(textView)
 
-        // Wait deterministically until panel is truly key window before replaying buffered initial keys
-        Task { @MainActor [weak self] in
-            for _ in 0..<15 {
-                try? await Task.sleep(nanoseconds: 20_000_000)
-                guard let self, self.needsInitialKeyReplay, self.panel.isVisible else { return }
-                if self.panel.isKeyWindow {
-                    self.triggerInitialKeyReplayIfNeeded()
-                    return
-                }
+        // Fallback safety timeout if windowDidBecomeKey never fires (never races with windowDidBecomeKey's 15ms TSM delay!)
+        handoffTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled, let self, self.sessionGeneration == sessionGen,
+                  self.needsInitialKeyReplay, self.panel.isVisible else { return }
+            if self.panel.isKeyWindow && self.keyReplayTask == nil {
+                self.triggerInitialKeyReplayIfNeeded()
+                return
             }
-            guard let self, self.needsInitialKeyReplay else { return }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled, self.sessionGeneration == sessionGen,
+                  self.needsInitialKeyReplay else { return }
+            if self.panel.isKeyWindow {
+                self.triggerInitialKeyReplayIfNeeded()
+                return
+            }
             self.needsInitialKeyReplay = false
             self.onCancelHandoff?()
             if !self.panel.isKeyWindow {
@@ -184,8 +199,13 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         translationTask?.cancel()
         translationTask = nil
         requestGeneration &+= 1
+        sessionGeneration &+= 1
         emptyDismissTask?.cancel()
         emptyDismissTask = nil
+        handoffTimeoutTask?.cancel()
+        handoffTimeoutTask = nil
+        keyReplayTask?.cancel()
+        keyReplayTask = nil
 
         stateMachine.reset()
         textView.string = ""
@@ -200,33 +220,31 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         }
 
         if restorePreviousApp, let app = previousApp, !app.isTerminated {
-            activateApp(app)
+            TextInjector.activateApp(app)
         }
     }
 
     private func triggerInitialKeyReplayIfNeeded() {
         guard needsInitialKeyReplay, panel.isVisible, panel.isKeyWindow else { return }
         needsInitialKeyReplay = false
+        handoffTimeoutTask?.cancel()
+        handoffTimeoutTask = nil
+        keyReplayTask = nil
         panel.makeFirstResponder(textView)
         onReadyForKeyReplay?()
-    }
-
-    private func activateApp(_ app: NSRunningApplication) {
-        if #available(macOS 14.0, *) {
-            app.activate()
-        } else {
-            app.activate(options: [.activateIgnoringOtherApps])
-        }
     }
 
     // MARK: - NSWindowDelegate
 
     public func windowDidBecomeKey(_ notification: Notification) {
         if needsInitialKeyReplay {
+            let sessionGen = sessionGeneration
+            keyReplayTask?.cancel()
             // Tiny 15ms delay ensures AppKit's TSM input context is fully attached to StagingTextView before replaying
-            Task { @MainActor [weak self] in
+            keyReplayTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 15_000_000)
-                self?.triggerInitialKeyReplayIfNeeded()
+                guard !Task.isCancelled, let self, self.sessionGeneration == sessionGen else { return }
+                self.triggerInitialKeyReplayIfNeeded()
             }
         }
     }
@@ -410,6 +428,9 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         previewContainerHeightConstraint = previewContainer.heightAnchor.constraint(equalToConstant: 0)
         previewLabelTrailingConstraint = previewLabel.trailingAnchor.constraint(equalTo: previewContainer.trailingAnchor, constant: -14)
 
+        let accentBottomConstraint = accentBar.bottomAnchor.constraint(equalTo: previewContainer.bottomAnchor, constant: -10)
+        accentBottomConstraint.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
             headerView.topAnchor.constraint(equalTo: visualEffect.topAnchor, constant: 8),
             headerView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor, constant: 12),
@@ -464,7 +485,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
 
             accentBar.leadingAnchor.constraint(equalTo: previewContainer.leadingAnchor, constant: 14),
             accentBar.topAnchor.constraint(equalTo: previewContainer.topAnchor, constant: 10),
-            accentBar.bottomAnchor.constraint(equalTo: previewContainer.bottomAnchor, constant: -10),
+            accentBottomConstraint,
             accentBar.widthAnchor.constraint(equalToConstant: 3),
 
             previewLabel.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 10),
@@ -510,11 +531,18 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
                 self.hasReceivedContentInSession = true
             }
 
+            // Always cancel in-flight translation & keep stateMachine synced BEFORE scheduling empty auto-dismiss
+            self.translationTask?.cancel()
+            self.translationTask = nil
+            self.requestGeneration &+= 1
+            self.stateMachine.updateInputText(newText)
+
             // If user deleted everything in the staging bar (and IME is not composing), auto-hide cleanly!
             if newText.isEmpty && !hasMarkedText && self.hasReceivedContentInSession && self.panel.isVisible {
                 self.emptyDismissTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 50_000_000)
-                    guard let self,
+                    guard !Task.isCancelled,
+                          let self,
                           self.panel.isVisible,
                           self.textView.string.isEmpty,
                           !self.textView.hasMarkedText() else { return }
@@ -523,9 +551,6 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
                 return
             }
 
-            self.translationTask?.cancel()
-            self.translationTask = nil
-            self.stateMachine.updateInputText(newText)
             self.renderState()
             self.resizeKeepingBottomAnchored()
         }
@@ -623,12 +648,16 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
     }
 
     @objc private func popupMenuWillOpen() {
+        popupCloseTask?.cancel()
+        popupCloseTask = nil
         isOpeningPopupMenu = true
     }
 
     @objc private func popupMenuDidClose() {
-        Task { @MainActor [weak self] in
+        popupCloseTask?.cancel()
+        popupCloseTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 60_000_000)
+            guard !Task.isCancelled else { return }
             self?.isOpeningPopupMenu = false
         }
     }
@@ -867,7 +896,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         let previewH = computePreviewHeight()
         scrollHeightConstraint.constant = inputH
         previewContainerHeightConstraint.constant = previewH
-        return 70 + inputH + previewH
+        return 72 + inputH + previewH
     }
 
     /// Expands or shrinks panel height while keeping the bottom edge anchored right above the chat box.

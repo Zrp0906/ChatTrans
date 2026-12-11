@@ -56,6 +56,8 @@ public final class StagingTextView: NSTextView {
         textColor = .labelColor
         insertionPointColor = .controlAccentColor
         textContainerInset = NSSize(width: 2, height: 6)
+        minSize = NSSize(width: 0, height: 0)
+        maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         isVerticallyResizable = true
         isHorizontallyResizable = false
         autoresizingMask = [.width]

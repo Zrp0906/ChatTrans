@@ -6,6 +6,7 @@ import TransCore
 public enum HotkeySlot: UInt32, CaseIterable {
     case toggleTranslationMode = 1
     case selectionTranslate = 2
+    case mainWindow = 3
 }
 
 /// Registers multiple system-wide Carbon hotkeys cleanly without needing Input Monitoring permission.
@@ -15,6 +16,8 @@ public final class HotkeyManager {
     private var hotKeyRefs: [HotkeySlot: EventHotKeyRef] = [:]
     private var registeredSpecs: [HotkeySlot: HotkeySpec] = [:]
     private var handlers: [HotkeySlot: () -> Void] = [:]
+    private var suspendedSpecs: [HotkeySlot: HotkeySpec] = [:]
+    private var isSuspended = false
     private var eventHandlerRef: EventHandlerRef?
 
     // Four-char signature "CTRS"
@@ -37,8 +40,15 @@ public final class HotkeyManager {
         let previousHandler = handlers[slot]
 
         // Already registered with this exact shortcut: just refresh handler
-        if previousSpec == spec, hotKeyRefs[slot] != nil {
+        if !isSuspended, previousSpec == spec, hotKeyRefs[slot] != nil {
             handlers[slot] = handler
+            return true
+        }
+
+        if isSuspended {
+            handlers[slot] = handler
+            suspendedSpecs[slot] = spec
+            registeredSpecs[slot] = spec
             return true
         }
 
@@ -95,6 +105,33 @@ public final class HotkeyManager {
     public func unregisterAll() {
         for slot in Array(hotKeyRefs.keys) {
             unregister(slot)
+        }
+        suspendedSpecs.removeAll()
+        isSuspended = false
+    }
+
+    /// Temporarily unregisters active Carbon hotkeys while recording a new shortcut in Settings
+    /// so pressing an already-bound shortcut is captured instead of executing its global action.
+    public func suspendAll() {
+        guard !isSuspended else { return }
+        isSuspended = true
+        suspendedSpecs = registeredSpecs
+        for slot in Array(hotKeyRefs.keys) {
+            if let ref = hotKeyRefs.removeValue(forKey: slot) {
+                UnregisterEventHotKey(ref)
+            }
+        }
+    }
+
+    public func resumeAll() {
+        guard isSuspended else { return }
+        isSuspended = false
+        let toRestore = suspendedSpecs
+        suspendedSpecs.removeAll()
+        for (slot, spec) in toRestore {
+            if hotKeyRefs[slot] == nil, registerCarbonHotKey(spec, for: slot) {
+                registeredSpecs[slot] = spec
+            }
         }
     }
 

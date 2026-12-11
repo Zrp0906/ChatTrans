@@ -16,6 +16,8 @@ public final class SelectionTriggerMonitor {
     private var mouseDownPoint: NSPoint?
     private var disarmWorkItem: DispatchWorkItem?
     private var evaluateWorkItem: DispatchWorkItem?
+    private var evalTask: Task<Void, Never>?
+    private var evalGeneration: UInt64 = 0
 
     /// System/file-manager apps where bare Enter performs core OS actions (e.g. Finder file rename) and should not be hijacked.
     nonisolated private static let excludedBundleIDs: Set<String> = [
@@ -29,6 +31,7 @@ public final class SelectionTriggerMonitor {
 
     /// UI chrome roles where a mouse drag/double-click is a control interaction rather than text selection.
     nonisolated private static let nonSelectionChromeRoles: Set<String> = [
+        "AXSecureTextField",
         "AXButton", "AXToolbar", "AXScrollBar", "AXTitleBar", "AXSplitGroup",
         "AXTabGroup", "AXOutline", "AXTable", "AXList", "AXSlider",
         "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenu"
@@ -42,6 +45,7 @@ public final class SelectionTriggerMonitor {
         if let o = appSwitchObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         disarmWorkItem?.cancel()
         evaluateWorkItem?.cancel()
+        evalTask?.cancel()
     }
 
     public func start() {
@@ -51,7 +55,7 @@ public final class SelectionTriggerMonitor {
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
             guard let self else { return }
             self.mouseDownPoint = NSEvent.mouseLocation
-            if self.isArmed || self.evaluateWorkItem != nil {
+            if self.isArmed || self.evaluateWorkItem != nil || self.evalTask != nil {
                 self.disarmNow()
             }
         }
@@ -93,8 +97,11 @@ public final class SelectionTriggerMonitor {
     }
 
     public func disarmNow() {
+        evalGeneration &+= 1
         evaluateWorkItem?.cancel()
         evaluateWorkItem = nil
+        evalTask?.cancel()
+        evalTask = nil
         disarmWorkItem?.cancel()
         disarmWorkItem = nil
         if isArmed {
@@ -128,14 +135,20 @@ public final class SelectionTriggerMonitor {
         }
 
         evaluateWorkItem?.cancel()
+        evalTask?.cancel()
+        evalTask = nil
+        evalGeneration &+= 1
+        let gen = evalGeneration
+        let targetPID = front.processIdentifier
         let primaryHeight = CaretLocator.resolvePrimaryScreenHeight()
         let startPt = downPoint ?? upPoint
 
         let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.isRunning else { return }
+            guard let self else { return }
+            self.evalTask = Task { @MainActor [weak self] in
+                guard let self, self.isRunning, self.evalGeneration == gen else { return }
                 guard let currentFront = NSWorkspace.shared.frontmostApplication,
-                      currentFront.processIdentifier == front.processIdentifier else {
+                      currentFront.processIdentifier == targetPID else {
                     return
                 }
 
@@ -148,7 +161,12 @@ public final class SelectionTriggerMonitor {
                     )
                 }.value
 
-                guard self.isRunning else { return }
+                guard !Task.isCancelled,
+                      self.isRunning,
+                      self.evalGeneration == gen,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
+                    return
+                }
                 if shouldArm {
                     self.armTemporarily()
                 }
@@ -166,6 +184,12 @@ public final class SelectionTriggerMonitor {
         primaryScreenHeight: CGFloat
     ) -> Bool {
         guard AccessibilityPermission.isTrusted else { return false }
+
+        // Never arm Enter-to-translate on password/secure fields in ANY application
+        if InputFocusMonitor.isSecureElementFocused(in: app) {
+            return false
+        }
+
         let bundleID = app.bundleIdentifier ?? ""
         let winAppKit = focusedWindowAppKitFrame(for: app, primaryScreenHeight: primaryScreenHeight)
 

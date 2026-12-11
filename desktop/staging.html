@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ChatTrans Staging</title>
+    <link rel="stylesheet" href="/src/shared/styles.css" />
+  </head>
+  <body class="window-floating">
+    <div id="staging-card" class="floating-panel staging-panel">
+      <div class="floating-header" data-tauri-drag-region>
+        <div class="header-left">
+          <select id="stg-source" class="pill-select compact" title="源语言"></select>
+          <span class="arrow">→</span>
+          <select id="stg-target" class="pill-select compact accent" title="目标语言 (Ctrl+1~6 秒切)"></select>
+          <select id="stg-engine" class="pill-select compact" title="切换引擎 (Ctrl+E)"></select>
+          <span id="stg-spinner" class="spinner hidden"></span>
+        </div>
+        <div class="header-right">
+          <button id="stg-mode" class="pill-btn compact" title="点击切换手动发 / 自动发"></button>
+          <button id="stg-settings" class="icon-btn compact" title="偏好设置">⚙</button>
+          <button id="stg-close" class="icon-btn compact" title="收起 (Esc)">✕</button>
+        </div>
+      </div>
+
+      <textarea
+        id="stg-input"
+        class="staging-textarea"
+        rows="1"
+        placeholder="输入内容，按 Enter 翻译..."
+        spellcheck="false"
+      ></textarea>
+
+      <div id="stg-preview-section" class="preview-section hidden">
+        <div class="accent-line" id="stg-accent-line"></div>
+        <div class="preview-body">
+          <div id="stg-preview-text" class="preview-text"></div>
+          <div class="preview-meta-row">
+            <span id="stg-meta" class="muted mono"></span>
+            <button id="stg-fix-key" class="pill-btn compact hidden">去配置密钥</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="floating-footer">
+        <span id="stg-hint" class="hint">Enter 翻译 · Ctrl+1~6 切语种 · Ctrl+E 切引擎 · Esc 隐藏</span>
+      </div>
+    </div>
+    <script type="module" src="/src/staging.ts"></script>
+  </body>
+</html>

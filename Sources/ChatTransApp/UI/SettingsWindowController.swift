@@ -11,11 +11,13 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     public init(
         onTriggerHotkeyChanged: @escaping (HotkeySpec) -> Bool,
-        onSelectionHotkeyChanged: @escaping (HotkeySpec) -> Bool
+        onSelectionHotkeyChanged: @escaping (HotkeySpec) -> Bool,
+        onMainWindowHotkeyChanged: @escaping (HotkeySpec) -> Bool
     ) {
         self.viewModel = SettingsViewModel(
             onTriggerHotkeyChanged: onTriggerHotkeyChanged,
-            onSelectionHotkeyChanged: onSelectionHotkeyChanged
+            onSelectionHotkeyChanged: onSelectionHotkeyChanged,
+            onMainWindowHotkeyChanged: onMainWindowHotkeyChanged
         )
         super.init()
     }
@@ -31,11 +33,12 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             let win = NSWindow(contentViewController: hosting)
             win.title = "ChatTrans 偏好设置"
             win.styleMask = [.titled, .closable, .miniaturizable]
-            win.setContentSize(NSSize(width: 520, height: 640))
+            win.setContentSize(NSSize(width: 520, height: 670))
             win.center()
             win.isReleasedWhenClosed = false
             win.delegate = self
             self.window = win
+            viewModel.ownerWindow = win
         }
 
         viewModel.beginAccessibilityPollingIfNeeded()
@@ -48,7 +51,12 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         viewModel.beginAccessibilityPollingIfNeeded()
     }
 
+    public func windowDidResignKey(_ notification: Notification) {
+        viewModel.stopHotkeyRecording()
+    }
+
     public func windowWillClose(_ notification: Notification) {
+        viewModel.stopHotkeyRecording()
         viewModel.stopAccessibilityPolling()
     }
 }
@@ -58,6 +66,7 @@ final class SettingsViewModel: ObservableObject {
     enum RecordingTarget {
         case triggerMode
         case selectionTranslate
+        case mainWindow
     }
 
     @Published var activeEngine: TranslationEngine = .deepl
@@ -76,6 +85,7 @@ final class SettingsViewModel: ObservableObject {
 
     @Published var isSelectionTranslateEnabled: Bool = true
     @Published var selectionHotkey: HotkeySpec = .defaultSelectionHotkey
+    @Published var mainWindowHotkey: HotkeySpec = .defaultMainWindowHotkey
     @Published var enableEnterToTranslateSelection: Bool = true
 
     @Published var showAPIKey: Bool = false
@@ -89,24 +99,33 @@ final class SettingsViewModel: ObservableObject {
     @Published var isAccessibilityTrusted: Bool = false
     @Published var cacheClearedNotice: Bool = false
 
+    weak var ownerWindow: NSWindow?
+
     private let onTriggerHotkeyChanged: (HotkeySpec) -> Bool
     private let onSelectionHotkeyChanged: (HotkeySpec) -> Bool
+    private let onMainWindowHotkeyChanged: (HotkeySpec) -> Bool
     private var keyMonitor: Any?
     private var axTimer: Timer?
+    private var testTask: Task<Void, Never>?
     private var configObserverID: UUID?
-    private var isReloadingFromStore = false
+    private var lastSyncedConfig: AppConfig = ConfigStore.shared.config
 
     init(
         onTriggerHotkeyChanged: @escaping (HotkeySpec) -> Bool,
-        onSelectionHotkeyChanged: @escaping (HotkeySpec) -> Bool
+        onSelectionHotkeyChanged: @escaping (HotkeySpec) -> Bool,
+        onMainWindowHotkeyChanged: @escaping (HotkeySpec) -> Bool
     ) {
         self.onTriggerHotkeyChanged = onTriggerHotkeyChanged
         self.onSelectionHotkeyChanged = onSelectionHotkeyChanged
+        self.onMainWindowHotkeyChanged = onMainWindowHotkeyChanged
         reloadFromStore()
-        // Keep Settings live-synced whenever external UI (menu bar / ⌘E / ⌘2 / ⌥Space) updates ConfigStore
-        configObserverID = ConfigStore.shared.addObserver { [weak self] cfg in
+        // Keep Settings live-synced with the latest ConfigStore state without reverting rapid user edits
+        configObserverID = ConfigStore.shared.addObserver { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.applyExternalConfig(cfg)
+                guard let self else { return }
+                let latest = ConfigStore.shared.config
+                guard latest != self.lastSyncedConfig else { return }
+                self.applyExternalConfig(latest)
             }
         }
     }
@@ -118,6 +137,7 @@ final class SettingsViewModel: ObservableObject {
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
         }
+        testTask?.cancel()
         axTimer?.invalidate()
     }
 
@@ -126,9 +146,30 @@ final class SettingsViewModel: ObservableObject {
         isAccessibilityTrusted = AccessibilityPermission.isTrusted
     }
 
+    private func buildConfigSnapshot() -> AppConfig {
+        AppConfig(
+            activeEngine: activeEngine,
+            deeplAPIKey: deeplAPIKey,
+            forceProEndpoint: forceProEndpoint,
+            youdaoAppKey: youdaoAppKey,
+            youdaoAppSecret: youdaoAppSecret,
+            triggerHotkey: triggerHotkey,
+            confirmKey: confirmKey,
+            deliveryMode: deliveryMode,
+            autoSendKey: autoSendKey,
+            enablePhraseCache: enablePhraseCache,
+            isTranslationModeEnabled: isTranslationModeEnabled,
+            isSelectionTranslateEnabled: isSelectionTranslateEnabled,
+            selectionHotkey: selectionHotkey,
+            mainWindowHotkey: mainWindowHotkey,
+            enableEnterToTranslateSelection: enableEnterToTranslateSelection,
+            stagingSourceLanguage: stagingSourceLanguage,
+            stagingTargetLanguage: stagingTargetLanguage
+        )
+    }
+
     private func applyExternalConfig(_ cfg: AppConfig) {
-        isReloadingFromStore = true
-        defer { isReloadingFromStore = false }
+        lastSyncedConfig = cfg
         if activeEngine != cfg.activeEngine { activeEngine = cfg.activeEngine }
         if deeplAPIKey != cfg.deeplAPIKey { deeplAPIKey = cfg.deeplAPIKey }
         if forceProEndpoint != cfg.forceProEndpoint { forceProEndpoint = cfg.forceProEndpoint }
@@ -144,29 +185,24 @@ final class SettingsViewModel: ObservableObject {
         if stagingTargetLanguage != cfg.stagingTargetLanguage { stagingTargetLanguage = cfg.stagingTargetLanguage }
         if isSelectionTranslateEnabled != cfg.isSelectionTranslateEnabled { isSelectionTranslateEnabled = cfg.isSelectionTranslateEnabled }
         if selectionHotkey != cfg.selectionHotkey { selectionHotkey = cfg.selectionHotkey }
+        if mainWindowHotkey != cfg.mainWindowHotkey { mainWindowHotkey = cfg.mainWindowHotkey }
         if enableEnterToTranslateSelection != cfg.enableEnterToTranslateSelection { enableEnterToTranslateSelection = cfg.enableEnterToTranslateSelection }
     }
 
     func saveChanges() {
-        guard !isReloadingFromStore else { return }
+        let next = buildConfigSnapshot()
+        guard next != lastSyncedConfig else { return }
+        lastSyncedConfig = next
         ConfigStore.shared.update { cfg in
-            cfg.activeEngine = activeEngine
-            cfg.deeplAPIKey = deeplAPIKey
-            cfg.forceProEndpoint = forceProEndpoint
-            cfg.youdaoAppKey = youdaoAppKey
-            cfg.youdaoAppSecret = youdaoAppSecret
-            cfg.triggerHotkey = triggerHotkey
-            cfg.confirmKey = confirmKey
-            cfg.deliveryMode = deliveryMode
-            cfg.autoSendKey = autoSendKey
-            cfg.enablePhraseCache = enablePhraseCache
-            cfg.isTranslationModeEnabled = isTranslationModeEnabled
-            cfg.stagingSourceLanguage = stagingSourceLanguage
-            cfg.stagingTargetLanguage = stagingTargetLanguage
-            cfg.isSelectionTranslateEnabled = isSelectionTranslateEnabled
-            cfg.selectionHotkey = selectionHotkey
-            cfg.enableEnterToTranslateSelection = enableEnterToTranslateSelection
+            cfg = next
         }
+    }
+
+    func cancelConnectionTest() {
+        testTask?.cancel()
+        testTask = nil
+        isTestingConnection = false
+        testStatusMessage = ""
     }
 
     var endpointHint: String {
@@ -182,10 +218,14 @@ final class SettingsViewModel: ObservableObject {
 
     func testConnection() {
         saveChanges()
+        testTask?.cancel()
+        testTask = nil
+
         switch activeEngine {
         case .deepl:
             let key = deeplAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty else {
+                isTestingConnection = false
                 testStatusIsSuccess = false
                 testStatusMessage = "请先输入 DeepL API Key"
                 return
@@ -193,19 +233,24 @@ final class SettingsViewModel: ObservableObject {
             isTestingConnection = true
             testStatusMessage = "正在连接 DeepL..."
             testStatusIsSuccess = false
-            Task {
+            let forcePro = forceProEndpoint
+            testTask = Task { [weak self] in
                 do {
                     let result = try await TranslationService.shared.testConnection(
                         apiKey: key,
-                        forcePro: forceProEndpoint
+                        forcePro: forcePro
                     )
-                    isTestingConnection = false
-                    testStatusIsSuccess = true
-                    testStatusMessage = "DeepL 连接成功：\"\(result.translatedText)\"（\(result.latencyMs)ms）"
+                    guard !Task.isCancelled, let self, self.activeEngine == .deepl else { return }
+                    self.isTestingConnection = false
+                    self.testStatusIsSuccess = true
+                    self.testStatusMessage = "DeepL 连接成功：\"\(result.translatedText)\"（\(result.latencyMs)ms）"
+                } catch is CancellationError {
+                    return
                 } catch {
-                    isTestingConnection = false
-                    testStatusIsSuccess = false
-                    testStatusMessage = error.localizedDescription
+                    guard !Task.isCancelled, let self, self.activeEngine == .deepl else { return }
+                    self.isTestingConnection = false
+                    self.testStatusIsSuccess = false
+                    self.testStatusMessage = error.localizedDescription
                 }
             }
 
@@ -213,6 +258,7 @@ final class SettingsViewModel: ObservableObject {
             let appKey = youdaoAppKey.trimmingCharacters(in: .whitespacesAndNewlines)
             let secret = youdaoAppSecret.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !appKey.isEmpty && !secret.isEmpty else {
+                isTestingConnection = false
                 testStatusIsSuccess = false
                 testStatusMessage = "请先输入有道应用 ID 和应用密钥"
                 return
@@ -220,19 +266,23 @@ final class SettingsViewModel: ObservableObject {
             isTestingConnection = true
             testStatusMessage = "正在连接有道智云..."
             testStatusIsSuccess = false
-            Task {
+            testTask = Task { [weak self] in
                 do {
                     let result = try await TranslationService.shared.testYoudaoConnection(
                         appKey: appKey,
                         appSecret: secret
                     )
-                    isTestingConnection = false
-                    testStatusIsSuccess = true
-                    testStatusMessage = "有道连接成功：\"\(result.translatedText)\"（\(result.latencyMs)ms）"
+                    guard !Task.isCancelled, let self, self.activeEngine == .youdao else { return }
+                    self.isTestingConnection = false
+                    self.testStatusIsSuccess = true
+                    self.testStatusMessage = "有道连接成功：\"\(result.translatedText)\"（\(result.latencyMs)ms）"
+                } catch is CancellationError {
+                    return
                 } catch {
-                    isTestingConnection = false
-                    testStatusIsSuccess = false
-                    testStatusMessage = error.localizedDescription
+                    guard !Task.isCancelled, let self, self.activeEngine == .youdao else { return }
+                    self.isTestingConnection = false
+                    self.testStatusIsSuccess = false
+                    self.testStatusMessage = error.localizedDescription
                 }
             }
         }
@@ -256,12 +306,22 @@ final class SettingsViewModel: ObservableObject {
         applyHotkey(.defaultSelectionHotkey, for: .selectionTranslate)
     }
 
+    func resetDefaultMainWindowHotkey() {
+        stopHotkeyRecording()
+        applyHotkey(.defaultMainWindowHotkey, for: .mainWindow)
+    }
+
     private func startHotkeyRecording(for target: RecordingTarget) {
         stopHotkeyRecording()
         recordingTarget = target
         hotkeyError = ""
+        HotkeyManager.shared.suspendAll()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let activeTarget = self.recordingTarget else { return event }
+            if let win = self.ownerWindow, event.window !== win {
+                self.stopHotkeyRecording()
+                return event
+            }
             if event.keyCode == UInt16(kVK_Escape) {
                 self.stopHotkeyRecording()
                 return nil
@@ -285,19 +345,23 @@ final class SettingsViewModel: ObservableObject {
         }
     }
 
-    private func stopHotkeyRecording() {
+    func stopHotkeyRecording() {
+        let wasRecording = (recordingTarget != nil || keyMonitor != nil)
         recordingTarget = nil
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
+        }
+        if wasRecording {
+            HotkeyManager.shared.resumeAll()
         }
     }
 
     private func applyHotkey(_ spec: HotkeySpec, for target: RecordingTarget) {
         switch target {
         case .triggerMode:
-            if spec == selectionHotkey {
-                hotkeyError = "不能与划词翻译快捷键重复"
+            if spec == selectionHotkey || spec == mainWindowHotkey {
+                hotkeyError = "不能与划词翻译或主窗口快捷键重复"
                 return
             }
             if onTriggerHotkeyChanged(spec) {
@@ -309,12 +373,25 @@ final class SettingsViewModel: ObservableObject {
             }
 
         case .selectionTranslate:
-            if spec == triggerHotkey {
-                hotkeyError = "不能与翻译模式开关热键重复"
+            if spec == triggerHotkey || spec == mainWindowHotkey {
+                hotkeyError = "不能与翻译模式或主窗口快捷键重复"
                 return
             }
             if onSelectionHotkeyChanged(spec) {
                 selectionHotkey = spec
+                hotkeyError = ""
+                saveChanges()
+            } else {
+                hotkeyError = "热键 \(spec.displayString) 可能已被其他应用占用，请换一个组合"
+            }
+
+        case .mainWindow:
+            if spec == triggerHotkey || spec == selectionHotkey {
+                hotkeyError = "不能与翻译模式或划词翻译快捷键重复"
+                return
+            }
+            if onMainWindowHotkeyChanged(spec) {
+                mainWindowHotkey = spec
                 hotkeyError = ""
                 saveChanges()
             } else {
@@ -379,7 +456,7 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: vm.activeEngine) { _, _ in
-                    vm.testStatusMessage = ""
+                    vm.cancelConnectionTest()
                     vm.saveChanges()
                 }
 
@@ -554,6 +631,27 @@ struct SettingsView: View {
                     }
                 }
 
+                HStack {
+                    Text("呼出主翻译窗口快捷键")
+                    Spacer()
+                    Button {
+                        vm.toggleRecording(.mainWindow)
+                    } label: {
+                        Text(vm.recordingTarget == .mainWindow ? "请按下组合键... (Esc取消)" : vm.mainWindowHotkey.displayString)
+                            .frame(minWidth: 110)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(vm.recordingTarget == .mainWindow ? .orange : .accentColor)
+
+                    if vm.mainWindowHotkey != .defaultMainWindowHotkey {
+                        Button("恢复默认") {
+                            vm.resetDefaultMainWindowHotkey()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
+                }
+
                 Toggle("划选只读文字后按 Enter 直接翻译", isOn: $vm.enableEnterToTranslateSelection)
                     .disabled(!vm.isSelectionTranslateEnabled)
                     .onChange(of: vm.enableEnterToTranslateSelection) { _, _ in vm.saveChanges() }
@@ -610,6 +708,6 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding(.vertical, 4)
-        .frame(width: 520, height: 640)
+        .frame(width: 520, height: 670)
     }
 }

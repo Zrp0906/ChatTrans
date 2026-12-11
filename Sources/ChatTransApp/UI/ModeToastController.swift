@@ -82,6 +82,10 @@ public final class ModeToastController {
         }
 
         effectView.state = .active
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            panel.animator().alphaValue = 1.0
+        }
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
 

@@ -1,8 +1,10 @@
-# macOS
+# OS metadata
 .DS_Store
 ._*
 .Spotlight-V100
 .Trashes
+Thumbs.db
+Desktop.ini
 
 # Swift Package Manager & Xcode build artifacts
 .build/
@@ -10,31 +12,77 @@
 DerivedData/
 *.xcodeproj/
 *.xcworkspace/
+*.xcarchive/
+*.xcresult/
 *.dSYM/
 *.dSYM
 
-# Packaged app bundles & releases
+# Packaged app bundles & release artifacts
 dist/
 *.app/
 *.dmg
 *.pkg
 *.zip
+*.tar.gz
+*.msi
+*.exe
+*.deb
+*.rpm
+*.AppImage
+*.sha256
+*.sig
 
-# Secrets, local configuration & signing material
+# Cross-platform desktop (Rust + Tauri + Node)
+desktop/node_modules/
+desktop/dist/
+desktop/.vite/
+desktop/*.tsbuildinfo
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+*.profraw
+*.profdata
+
+# Secrets, local configuration, API keys & code-signing / notarization material
 .env
 .env.*
+!.env.example
 config.json
+.config-*.tmp
 *.local.json
+*.local.toml
 secrets.*
-*.key
-*.pem
+*.secret
+*.secrets
+credentials.json
+*.credentials
+AuthKey_*.p8
+*.p8
 *.p12
+*.pfx
+*.pem
+*.key
 *.cer
+*.crt
+*.jks
+*.keystore
 *.mobileprovision
+*.provisionprofile
+notary*.json
+sparkle_eddsa*
+id_rsa*
+id_ed25519*
 
-# Editors & logs
+# Editors, AI tooling & logs
 .vscode/
 .idea/
+.cursor/
+.claude/
 *.swp
+*.swo
 *~
+*.tmp
+*.bak
 *.log
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*

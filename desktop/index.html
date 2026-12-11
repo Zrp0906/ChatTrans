@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ChatTrans 翻译</title>
+    <link rel="stylesheet" href="/src/shared/styles.css" />
+  </head>
+  <body class="window-main">
+    <div class="main-shell">
+      <header class="toolbar">
+        <div class="toolbar-group">
+          <select id="main-source" class="pill-select" title="源语言"></select>
+          <button id="main-swap" class="icon-btn" title="互换语言">⇄</button>
+          <select id="main-target" class="pill-select accent" title="目标语言"></select>
+        </div>
+        <div class="toolbar-group">
+          <button id="toggle-staging" class="pill-toggle" title="点击开关打字暂存翻译模式"></button>
+          <button id="toggle-selection" class="pill-toggle" title="点击开关划词翻译"></button>
+          <button id="open-staging-now" class="pill-btn" title="立即呼出暂存条">暂存条</button>
+          <button id="open-settings" class="icon-btn" title="偏好设置 (Ctrl+,)">⚙</button>
+        </div>
+      </header>
+
+      <main class="dual-cards">
+        <section class="card">
+          <div class="card-header">
+            <div class="card-header-left">
+              <span class="card-title">原文</span>
+              <span id="main-char-count" class="muted mono">0 字</span>
+            </div>
+            <button id="main-clear" class="text-btn" title="清空 (Ctrl+K)">清空</button>
+          </div>
+          <textarea
+            id="main-source-input"
+            class="card-textarea"
+            placeholder="输入或粘贴要翻译的文本，按 Enter / Ctrl+Enter 翻译..."
+            spellcheck="false"
+          ></textarea>
+          <div class="card-footer">
+            <span class="hint">Enter 翻译 · Shift+Enter 换行 · Ctrl+K 清空</span>
+            <button id="main-translate" class="primary-btn">翻译</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div class="card-header-left">
+              <span class="card-title">译文</span>
+              <select id="main-engine" class="pill-select compact" title="切换翻译引擎 (Ctrl+E)"></select>
+              <span id="main-detected" class="muted truncate"></span>
+              <span id="main-meta" class="muted mono"></span>
+            </div>
+            <button id="main-copy" class="pill-btn compact" title="复制译文 (Ctrl+C)">复制译文</button>
+          </div>
+          <div id="main-result-wrap" class="result-area">
+            <div id="main-result-text" class="result-text"></div>
+            <div id="main-result-dict" class="result-dict hidden"></div>
+            <div id="main-fix-key-wrap" class="fix-key-wrap hidden">
+              <button id="main-fix-key" class="primary-btn compact">前往设置配置翻译密钥</button>
+            </div>
+          </div>
+          <div class="card-footer">
+            <span class="hint">Ctrl+C 复制译文 · Esc 关闭窗口 · 关闭后仍在托盘后台运行</span>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Clean Preferences Modal -->
+    <div id="settings-backdrop" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2>ChatTrans 偏好设置</h2>
+          <button id="settings-close" class="icon-btn" title="关闭">✕</button>
+        </div>
+        <div class="modal-body">
+          <section class="settings-section">
+            <h3>翻译引擎（支持随时切换）</h3>
+            <div class="field-row">
+              <label>当前默认引擎</label>
+              <select id="cfg-engine" class="input-control">
+                <option value="deepl">DeepL API</option>
+                <option value="youdao">有道智云翻译</option>
+              </select>
+            </div>
+
+            <div id="cfg-deepl-group">
+              <div class="field-row">
+                <label>DeepL API Key</label>
+                <input id="cfg-deepl-key" type="password" class="input-control" placeholder="输入 DeepL API Key（如 xxxxxxxx...:fx）" />
+              </div>
+              <label class="check-row">
+                <input id="cfg-force-pro" type="checkbox" />
+                <span>强制使用 DeepL Pro 端点（默认 :fx 自动走 Free）</span>
+              </label>
+            </div>
+
+            <div id="cfg-youdao-group" class="hidden">
+              <div class="field-row">
+                <label>有道应用 ID</label>
+                <input id="cfg-youdao-key" type="text" class="input-control" placeholder="有道智云 AppKey" />
+              </div>
+              <div class="field-row">
+                <label>有道应用密钥</label>
+                <input id="cfg-youdao-secret" type="password" class="input-control" placeholder="有道智云 AppSecret" />
+              </div>
+            </div>
+
+            <div class="inline-actions">
+              <button id="cfg-test-btn" class="pill-btn">测试连接</button>
+              <span id="cfg-test-status" class="status-msg"></span>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h3>发消息 · 打字暂存区</h3>
+            <label class="check-row">
+              <input id="cfg-translation-mode" type="checkbox" />
+              <span>开启打字暂存翻译模式（Windows 支持打字即弹，Linux/全平台支持热键呼出）</span>
+            </label>
+            <div class="field-grid">
+              <div class="field-row">
+                <label>暂存区热键</label>
+                <input id="cfg-trigger-hotkey" type="text" class="input-control mono" placeholder="Alt+Space" />
+              </div>
+              <div class="field-row">
+                <label>两步确认键</label>
+                <select id="cfg-confirm-key" class="input-control">
+                  <option value="enter">Enter（推荐）</option>
+                  <option value="tab">Tab</option>
+                  <option value="space">Space（空格）</option>
+                  <option value="ctrl_enter">Ctrl + Enter</option>
+                </select>
+              </div>
+              <div class="field-row">
+                <label>暂存源语言</label>
+                <select id="cfg-staging-source" class="input-control"></select>
+              </div>
+              <div class="field-row">
+                <label>暂存目标语言</label>
+                <select id="cfg-staging-target" class="input-control"></select>
+              </div>
+              <div class="field-row">
+                <label>确认上屏后</label>
+                <select id="cfg-delivery-mode" class="input-control">
+                  <option value="insert_only">仅填入聊天栏（手动发）</option>
+                  <option value="insert_and_send">填入并自动发送</option>
+                </select>
+              </div>
+              <div class="field-row">
+                <label>自动发送键</label>
+                <select id="cfg-autosend-key" class="input-control">
+                  <option value="enter">Enter</option>
+                  <option value="ctrl_enter">Ctrl + Enter</option>
+                </select>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h3>看消息 · 划词翻译 & 缓存</h3>
+            <label class="check-row">
+              <input id="cfg-selection-mode" type="checkbox" />
+              <span>开启划词翻译</span>
+            </label>
+            <div class="field-grid">
+              <div class="field-row">
+                <label>划词翻译热键</label>
+                <input id="cfg-selection-hotkey" type="text" class="input-control mono" placeholder="Alt+D" />
+              </div>
+              <div class="field-row">
+                <label>主窗口呼出热键</label>
+                <input id="cfg-main-hotkey" type="text" class="input-control mono" placeholder="Alt+T" />
+              </div>
+            </div>
+            <div class="inline-actions space-between">
+              <label class="check-row">
+                <input id="cfg-cache-enabled" type="checkbox" />
+                <span>启用本地短语缓存（0ms 出译文并保留词典详情）</span>
+              </label>
+              <button id="cfg-clear-cache" class="pill-btn compact">清空缓存</button>
+            </div>
+            <p id="cfg-platform-note" class="platform-note"></p>
+            <p id="cfg-save-error" class="error-msg hidden"></p>
+          </section>
+        </div>
+        <div class="modal-footer">
+          <button id="settings-cancel" class="pill-btn">取消</button>
+          <button id="settings-save" class="primary-btn">保存设置</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

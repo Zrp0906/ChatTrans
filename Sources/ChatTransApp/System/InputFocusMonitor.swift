@@ -34,6 +34,7 @@ public final class InputFocusMonitor {
     private var isSystemAsleep = false
     private var isEvaluating = false
     private var needsAnotherEvaluation = false
+    private var evaluationGeneration: UInt64 = 0
     private var pollTimer: Timer?
     private var debounceWorkItem: DispatchWorkItem?
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -57,14 +58,18 @@ public final class InputFocusMonitor {
 
         let wsCenter = NSWorkspace.shared.notificationCenter
 
-        // 1. App activation changes (event-driven, zero polling needed)
+        // 1. App activation changes: immediately disarm stale previous app, then re-evaluate
         workspaceObservers.append(wsCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.scheduleDebouncedEvaluation(delay: 0.05)
+                guard let self, self.isRunning else { return }
+                self.evaluationGeneration &+= 1
+                self.currentInput = nil
+                self.onInputFocusChanged?(nil)
+                self.scheduleDebouncedEvaluation(delay: 0.05)
             }
         })
 
@@ -80,8 +85,12 @@ public final class InputFocusMonitor {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.isSystemAsleep = true
-                    self?.debounceWorkItem?.cancel()
+                    guard let self else { return }
+                    self.isSystemAsleep = true
+                    self.evaluationGeneration &+= 1
+                    self.currentInput = nil
+                    self.onInputFocusChanged?(nil)
+                    self.debounceWorkItem?.cancel()
                 }
             })
         }
@@ -127,6 +136,7 @@ public final class InputFocusMonitor {
         isSystemAsleep = false
         isEvaluating = false
         needsAnotherEvaluation = false
+        evaluationGeneration &+= 1
         currentInput = nil
 
         for obs in workspaceObservers {
@@ -179,6 +189,7 @@ public final class InputFocusMonitor {
             return
         }
         if front.bundleIdentifier == Bundle.main.bundleIdentifier {
+            currentInput = nil
             onInputFocusChanged?(nil)
             return
         }
@@ -189,6 +200,8 @@ public final class InputFocusMonitor {
         }
         isEvaluating = true
         needsAnotherEvaluation = false
+        let gen = evaluationGeneration
+        let frontPID = front.processIdentifier
 
         let primaryHeight = CaretLocator.resolvePrimaryScreenHeight()
         let myBundleID = Bundle.main.bundleIdentifier
@@ -202,10 +215,18 @@ public final class InputFocusMonitor {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isEvaluating = false
-                guard self.isRunning else { return }
-                self.currentInput = info
-                self.onInputFocusChanged?(info)
-                if self.needsAnotherEvaluation {
+                guard self.isRunning, !self.isSystemAsleep else { return }
+
+                let stillSameFrontApp =
+                    self.evaluationGeneration == gen &&
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID
+
+                if stillSameFrontApp {
+                    self.currentInput = info
+                    self.onInputFocusChanged?(info)
+                }
+
+                if self.needsAnotherEvaluation || !stillSameFrontApp {
                     self.needsAnotherEvaluation = false
                     self.evaluateNow()
                 }
@@ -236,10 +257,10 @@ public final class InputFocusMonitor {
         AXSafeHelper.configureTimeouts(for: axApp, seconds: 0.15)
         AXSafeHelper.enableManualAccessibilityOnceIfNeeded(pid: app.processIdentifier, bundleID: bundleID, axApp: axApp)
 
-        let element = readFocusedElement(from: axApp)
+        let element = readFocusedElement(from: axApp, expectedPID: app.processIdentifier)
 
-        // Never intercept secure password fields in any app (including custom chat apps)
-        if let element, isSecureField(element) {
+        // Never intercept secure password fields (element or ancestors) in any app, including custom chat apps
+        if let element, isSecureElementOrAncestor(element) {
             return nil
         }
 
@@ -271,13 +292,45 @@ public final class InputFocusMonitor {
             bundleID: app.bundleIdentifier ?? "",
             axApp: axApp
         )
-        guard let element = readFocusedElement(from: axApp) else { return false }
+        guard let element = readFocusedElement(from: axApp, expectedPID: app.processIdentifier) else { return false }
         return isEditableTextInputOrAncestor(element)
+    }
+
+    /// Returns true if `app`'s currently focused element (or up to 2 ancestor levels) is a password / secure field.
+    nonisolated public static func isSecureElementFocused(in app: NSRunningApplication) -> Bool {
+        guard AccessibilityPermission.isTrusted else { return false }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXSafeHelper.configureTimeouts(for: axApp, seconds: 0.15)
+        guard let element = readFocusedElement(from: axApp, expectedPID: app.processIdentifier) else { return false }
+        return isSecureElementOrAncestor(element)
+    }
+
+    /// Checks `element` and up to 2 ancestor levels for `AXSecureTextField`.
+    nonisolated public static func isSecureElementOrAncestor(_ element: AXUIElement) -> Bool {
+        if isSecureField(element) {
+            return true
+        }
+        var current = element
+        for _ in 0..<2 {
+            var parentVal: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentVal) == .success,
+                  let parentObj = parentVal,
+                  CFGetTypeID(parentObj) == AXUIElementGetTypeID() else {
+                break
+            }
+            let parent = unsafeBitCast(parentObj, to: AXUIElement.self)
+            AXSafeHelper.configureTimeouts(for: parent, seconds: 0.15)
+            if isSecureField(parent) {
+                return true
+            }
+            current = parent
+        }
+        return false
     }
 
     // MARK: - Accessibility Element Inspection
 
-    nonisolated private static func readFocusedElement(from axApp: AXUIElement) -> AXUIElement? {
+    nonisolated private static func readFocusedElement(from axApp: AXUIElement, expectedPID: pid_t) -> AXUIElement? {
         var focusedValue: CFTypeRef?
         if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedValue) == .success,
            let elemObj = focusedValue,
@@ -294,8 +347,11 @@ public final class InputFocusMonitor {
            let elemObj = sysFocused,
            CFGetTypeID(elemObj) == AXUIElementGetTypeID() {
             let elem = unsafeBitCast(elemObj, to: AXUIElement.self)
-            AXSafeHelper.configureTimeouts(for: elem, seconds: 0.15)
-            return elem
+            var elemPID: pid_t = 0
+            if AXUIElementGetPid(elem, &elemPID) == .success, elemPID == expectedPID {
+                AXSafeHelper.configureTimeouts(for: elem, seconds: 0.15)
+                return elem
+            }
         }
 
         return nil

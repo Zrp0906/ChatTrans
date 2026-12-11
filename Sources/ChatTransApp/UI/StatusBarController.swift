@@ -92,7 +92,26 @@ public final class StatusBarController: NSObject {
         menu.addItem(.separator())
         menu.addItem(quitItem)
 
-        statusItem.menu = menu
+        // Left-click pops up the main translator window to the front; right-click (or Ctrl+click) opens the menu.
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+    }
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isRightClick = event?.type == .rightMouseUp ||
+            (event?.modifierFlags.contains(.control) == true)
+
+        if isRightClick {
+            refreshUI(config: ConfigStore.shared.config)
+            statusItem.menu = menu
+            sender.performClick(nil)
+        } else {
+            onOpenMainWindow?()
+        }
     }
 
     private func refreshUI(config: AppConfig) {
@@ -108,9 +127,11 @@ public final class StatusBarController: NSObject {
             button.title = enabled ? " \(config.stagingTargetLanguage.shortName)" : ""
             button.alphaValue = enabled ? 1.0 : 0.6
             button.toolTip = enabled
-                ? "ChatTrans 翻译模式已开启（目标：\(config.stagingTargetLanguage.displayName)，\(config.triggerHotkey.displayString) 关闭）"
-                : "ChatTrans 翻译模式已关闭（正常输入法，\(config.triggerHotkey.displayString) 开启）"
+                ? "左键打开翻译窗口（\(config.mainWindowHotkey.displayString)）· 右键打开菜单\n打字暂存已开启（目标：\(config.stagingTargetLanguage.displayName)，\(config.triggerHotkey.displayString) 关闭）"
+                : "左键打开翻译窗口（\(config.mainWindowHotkey.displayString)）· 右键打开菜单\n打字暂存已关闭（\(config.triggerHotkey.displayString) 开启）"
         }
+
+        openMainWindowItem.title = "打开翻译窗口（\(config.mainWindowHotkey.displayString)）"
 
         toggleModeItem.title = enabled
             ? "打字暂存翻译：已开启（\(config.triggerHotkey.displayString) 关闭）"
@@ -197,5 +218,9 @@ public final class StatusBarController: NSObject {
 extension StatusBarController: NSMenuDelegate {
     public func menuWillOpen(_ menu: NSMenu) {
         refreshUI(config: ConfigStore.shared.config)
+    }
+
+    public func menuDidClose(_ menu: NSMenu) {
+        statusItem.menu = nil
     }
 }

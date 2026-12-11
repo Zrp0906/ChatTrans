@@ -4,11 +4,14 @@ import Cocoa
 
 /// Reads currently selected text from any macOS application (including WeChat, Chrome, PDFs, Electron):
 /// 1. Tries Accessibility `kAXSelectedTextAttribute` first (0ms, never touches clipboard).
-/// 2. Falls back to lossless Cmd+C copy + immediate full clipboard restoration for custom-rendered views like WeChat.
+/// 2. Aborts immediately (no clipboard fallback!) if a password/secure field is focused.
+/// 3. Falls back to lossless Cmd+C copy + immediate full clipboard restoration for custom-rendered views like WeChat.
 @MainActor
 public enum SelectionReader {
-    private struct PasteboardSnapshot {
-        let items: [[NSPasteboard.PasteboardType: Data]]
+    private enum AXSelectionOutcome: Sendable {
+        case text(String)
+        case blockedSecureField
+        case unavailable
     }
 
     private static var isReadingViaClipboard = false
@@ -19,11 +22,17 @@ public enum SelectionReader {
 
         // 1. Direct Accessibility selection read off the Main Thread with strict 150ms timeout
         if let frontApp, frontApp.bundleIdentifier != myBundleID {
-            let axText = await Task.detached(priority: .userInitiated) {
+            let outcome = await Task.detached(priority: .userInitiated) {
                 readSelectedTextViaAX(app: frontApp)
             }.value
-            if let axText, !axText.isEmpty {
+            switch outcome {
+            case .text(let axText):
                 return axText
+            case .blockedSecureField:
+                // Never fall back to Cmd+C on password fields!
+                return nil
+            case .unavailable:
+                break
             }
         }
 
@@ -31,13 +40,14 @@ public enum SelectionReader {
         return await readSelectedTextViaClipboardFallback()
     }
 
-    nonisolated private static func readSelectedTextViaAX(app: NSRunningApplication) -> String? {
-        guard AccessibilityPermission.isTrusted else { return nil }
+    nonisolated private static func readSelectedTextViaAX(app: NSRunningApplication) -> AXSelectionOutcome {
+        guard AccessibilityPermission.isTrusted else { return .unavailable }
 
-        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        let targetPID = app.processIdentifier
+        let axApp = AXUIElementCreateApplication(targetPID)
         AXSafeHelper.configureTimeouts(for: axApp, seconds: 0.15)
         AXSafeHelper.enableManualAccessibilityOnceIfNeeded(
-            pid: app.processIdentifier,
+            pid: targetPID,
             bundleID: app.bundleIdentifier ?? "",
             axApp: axApp
         )
@@ -55,20 +65,20 @@ public enum SelectionReader {
             if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &sysVal) == .success,
                let obj = sysVal,
                CFGetTypeID(obj) == AXUIElementGetTypeID() {
-                targetElement = unsafeBitCast(obj, to: AXUIElement.self)
+                let candidate = unsafeBitCast(obj, to: AXUIElement.self)
+                var elemPID: pid_t = 0
+                if AXUIElementGetPid(candidate, &elemPID) == .success, elemPID == targetPID {
+                    targetElement = candidate
+                }
             }
         }
 
-        guard let element = targetElement else { return nil }
+        guard let element = targetElement else { return .unavailable }
         AXSafeHelper.configureTimeouts(for: element, seconds: 0.15)
 
-        // Never read selected text from secure password fields
-        var roleVal: CFTypeRef?
-        var subroleVal: CFTypeRef?
-        _ = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleVal)
-        _ = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleVal)
-        if (roleVal as? String) == "AXSecureTextField" || (subroleVal as? String) == "AXSecureTextField" {
-            return nil
+        // Never read selected text from secure password fields (check element + ancestors)
+        if InputFocusMonitor.isSecureElementOrAncestor(element) {
+            return .blockedSecureField
         }
 
         var selectedVal: CFTypeRef?
@@ -76,10 +86,10 @@ public enum SelectionReader {
            let raw = selectedVal as? String {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                return trimmed
+                return .text(trimmed)
             }
         }
-        return nil
+        return .unavailable
     }
 
     private static func readSelectedTextViaClipboardFallback() async -> String? {
@@ -89,7 +99,7 @@ public enum SelectionReader {
         defer { isReadingViaClipboard = false }
 
         let pasteboard = NSPasteboard.general
-        let snapshot = capturePasteboard(pasteboard)
+        let txID = ClipboardTransactionManager.shared.beginTemporaryTransaction()
 
         pasteboard.clearContents()
         let beforeCount = pasteboard.changeCount
@@ -108,10 +118,10 @@ public enum SelectionReader {
         }
 
         let afterCopyCount = pasteboard.changeCount
-        // Restore user's original clipboard cleanly if nothing else modified it
-        if pasteboard.changeCount == afterCopyCount {
-            restorePasteboard(snapshot, to: pasteboard)
-        }
+        ClipboardTransactionManager.shared.finishImmediately(
+            transactionID: txID,
+            expectedChangeCount: afterCopyCount
+        )
 
         guard let text = copiedText, !text.isEmpty else { return nil }
         return text
@@ -130,38 +140,5 @@ public enum SelectionReader {
         up.setIntegerValueField(.eventSourceUserData, value: TypingInterceptTap.syntheticEventTag)
         down.post(tap: .cgSessionEventTap)
         up.post(tap: .cgSessionEventTap)
-    }
-
-    private static func capturePasteboard(_ pasteboard: NSPasteboard) -> PasteboardSnapshot {
-        guard let items = pasteboard.pasteboardItems, !items.isEmpty else {
-            return PasteboardSnapshot(items: [])
-        }
-        var saved: [[NSPasteboard.PasteboardType: Data]] = []
-        for item in items {
-            var dict: [NSPasteboard.PasteboardType: Data] = [:]
-            for type in item.types {
-                if let data = item.data(forType: type) {
-                    dict[type] = data
-                }
-            }
-            if !dict.isEmpty {
-                saved.append(dict)
-            }
-        }
-        return PasteboardSnapshot(items: saved)
-    }
-
-    private static func restorePasteboard(_ snapshot: PasteboardSnapshot, to pasteboard: NSPasteboard) {
-        pasteboard.clearContents()
-        guard !snapshot.items.isEmpty else { return }
-        var restored: [NSPasteboardItem] = []
-        for dict in snapshot.items {
-            let item = NSPasteboardItem()
-            for (type, data) in dict {
-                item.setData(data, forType: type)
-            }
-            restored.append(item)
-        }
-        pasteboard.writeObjects(restored)
     }
 }

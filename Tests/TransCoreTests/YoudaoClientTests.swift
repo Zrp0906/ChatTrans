@@ -19,6 +19,16 @@ struct YoudaoClientTests {
         let emojiText = "你好世界😊今天天气真好我们一起去吃饭吧！"
         #expect(emojiText.utf16.count == 21)
         #expect(YoudaoClient.truncateInput(emojiText) == "你好世界😊今天天气21好我们一起去吃饭吧！")
+
+        // Emoji straddling the UTF-16 index 10 boundary (indices 9 and 10) must emit "?" instead of U+FFFD
+        let splitHeadEmoji = "123456789😊abcdefghijk"
+        #expect(splitHeadEmoji.utf16.count == 22)
+        #expect(YoudaoClient.truncateInput(splitHeadEmoji) == "123456789?22bcdefghijk")
+
+        // Emoji straddling the tail boundary (last 10 units starts at low surrogate)
+        let splitTailEmoji = "abcdefghijk😊123456789"
+        #expect(splitTailEmoji.utf16.count == 22)
+        #expect(YoudaoClient.truncateInput(splitTailEmoji) == "abcdefghij22?123456789")
     }
 
     @Test("Youdao v3 SHA-256 signature and form request match official specification")

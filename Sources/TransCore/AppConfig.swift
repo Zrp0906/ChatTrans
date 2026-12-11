@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Selectable translation engine backend.
@@ -119,6 +120,8 @@ public struct HotkeySpec: Codable, Equatable, Sendable {
     public static let defaultTrigger = HotkeySpec(keyCode: 49, modifiers: optionMask)
     /// Default selection-translate hotkey: Option + D (⌥D).
     public static let defaultSelectionHotkey = HotkeySpec(keyCode: 2, modifiers: optionMask)
+    /// Default main translator window hotkey: Option + T (⌥T).
+    public static let defaultMainWindowHotkey = HotkeySpec(keyCode: 17, modifiers: optionMask)
 
     public init(keyCode: UInt32, modifiers: UInt32) {
         self.keyCode = keyCode
@@ -202,6 +205,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var isSelectionTranslateEnabled: Bool
     /// Global shortcut to translate currently selected text anywhere (default: ⌥D).
     public var selectionHotkey: HotkeySpec
+    /// Global shortcut to summon the main translator window to the front (default: ⌥T).
+    public var mainWindowHotkey: HotkeySpec
     /// When true, pressing Enter right after drag/double-click selecting read-only text translates it immediately.
     public var enableEnterToTranslateSelection: Bool
     /// Source language for the outgoing chat staging bar (default: Simplified Chinese).
@@ -223,6 +228,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         isTranslationModeEnabled: Bool = true,
         isSelectionTranslateEnabled: Bool = true,
         selectionHotkey: HotkeySpec = .defaultSelectionHotkey,
+        mainWindowHotkey: HotkeySpec = .defaultMainWindowHotkey,
         enableEnterToTranslateSelection: Bool = true,
         stagingSourceLanguage: DeepLLanguage = .zhHans,
         stagingTargetLanguage: DeepLLanguage = .en
@@ -240,6 +246,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.isTranslationModeEnabled = isTranslationModeEnabled
         self.isSelectionTranslateEnabled = isSelectionTranslateEnabled
         self.selectionHotkey = selectionHotkey
+        self.mainWindowHotkey = mainWindowHotkey
         self.enableEnterToTranslateSelection = enableEnterToTranslateSelection
         self.stagingSourceLanguage = stagingSourceLanguage
         self.stagingTargetLanguage = stagingTargetLanguage
@@ -261,6 +268,7 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.isTranslationModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .isTranslationModeEnabled) ?? true
         self.isSelectionTranslateEnabled = try c.decodeIfPresent(Bool.self, forKey: .isSelectionTranslateEnabled) ?? true
         self.selectionHotkey = try c.decodeIfPresent(HotkeySpec.self, forKey: .selectionHotkey) ?? .defaultSelectionHotkey
+        self.mainWindowHotkey = try c.decodeIfPresent(HotkeySpec.self, forKey: .mainWindowHotkey) ?? .defaultMainWindowHotkey
         self.enableEnterToTranslateSelection = try c.decodeIfPresent(Bool.self, forKey: .enableEnterToTranslateSelection) ?? true
         self.stagingSourceLanguage = try c.decodeIfPresent(DeepLLanguage.self, forKey: .stagingSourceLanguage) ?? .zhHans
         self.stagingTargetLanguage = try c.decodeIfPresent(DeepLLanguage.self, forKey: .stagingTargetLanguage) ?? .en
@@ -297,6 +305,7 @@ public final class ConfigStore: @unchecked Sendable {
     public static let shared = ConfigStore()
 
     private let lock = NSLock()
+    private let ioLock = NSLock()
     private let fileURL: URL
     private var _config: AppConfig
     private var observers: [UUID: (AppConfig) -> Void] = [:]
@@ -332,9 +341,10 @@ public final class ConfigStore: @unchecked Sendable {
         let snapshotObservers = Array(observers.values)
         lock.unlock()
 
-        save(next)
+        saveLatest()
+        let latest = config
         for obs in snapshotObservers {
-            obs(next)
+            obs(latest)
         }
     }
 
@@ -358,13 +368,46 @@ public final class ConfigStore: @unchecked Sendable {
         return try? JSONDecoder().decode(AppConfig.self, from: data)
     }
 
-    private func save(_ config: AppConfig) {
+    /// Serialized, atomic write creating the temp file directly with 0600 permissions before writing secrets.
+    private func saveLatest() {
+        ioLock.lock()
+        defer { ioLock.unlock() }
+
+        let latest = config
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(config) else { return }
-        try? data.write(to: fileURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        guard let data = try? encoder.encode(latest) else { return }
+
+        let tmpURL = dir.appendingPathComponent(".config-\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_TRUNC, mode_t(0o600))
+        guard fd >= 0 else { return }
+
+        var writeOK = true
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var remaining = rawBuf.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written <= 0 {
+                    writeOK = false
+                    break
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        _ = Darwin.close(fd)
+
+        if writeOK {
+            if Darwin.rename(tmpURL.path, fileURL.path) != 0 {
+                try? FileManager.default.removeItem(at: tmpURL)
+            }
+        } else {
+            try? FileManager.default.removeItem(at: tmpURL)
+        }
     }
 }

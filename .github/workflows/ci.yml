@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
-    name: Build & Test (macOS)
+  macos-swift:
+    name: Build & Test (macOS Native Swift)
     runs-on: macos-15
 
     steps:
@@ -26,8 +26,89 @@ jobs:
           xcode-select -p
           swift --version
 
-      - name: Run unit tests
+      - name: Run Swift unit tests
         run: ./scripts/test.sh
 
-      - name: Build release app bundle
+      - name: Build macOS release app bundle
         run: ./scripts/build_app.sh
+
+  windows-tauri:
+    name: Build & Test (Windows Rust + Tauri)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install frontend dependencies & build UI
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust unit tests & typecheck
+        working-directory: desktop/src-tauri
+        run: |
+          cargo test
+          cargo check --release
+
+  linux-tauri:
+    name: Build & Test (Linux Rust + Tauri)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GTK / WebKit dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libssl-dev
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install frontend dependencies & build UI
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust unit tests & typecheck
+        working-directory: desktop/src-tauri
+        run: |
+          cargo test
+          cargo check --release

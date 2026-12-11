@@ -1,10 +1,11 @@
 # ChatTrans
 
-[![Platform](https://img.shields.io/badge/macOS-14.0%2B-blue.svg)](https://www.apple.com/macos/)
-[![Swift](https://img.shields.io/badge/Swift-6.0-orange.svg)](https://swift.org/)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-blue.svg)](#安装方式)
+[![macOS](https://img.shields.io/badge/macOS-Swift%206%20Native-orange.svg)](Sources/)
+[![Win/Linux](https://img.shields.io/badge/Windows%20%26%20Linux-Rust%20%2B%20Tauri%20v2-teal.svg)](desktop/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-green.svg)](LICENSE)
 
-一个极简的 macOS 原生菜单栏实时聊天翻译助手，集**打字暂存区翻译、划词浮窗翻译、独立主翻译窗口**于一体。**不替代你的系统输入法**，100% 保留你原本的中文输入法手感，通过「开始打字自动弹出暂存区 → 确认翻译预览 → 再次确认填入聊天栏」两步完成跨语言聊天。
+一个极简的跨平台实时聊天翻译助手（**macOS 原生 Swift 版 + Windows / Linux Rust + Tauri v2 版**），集**打字暂存区翻译、划词浮窗翻译、独立主翻译窗口**于一体。**不替代你的系统输入法**，100% 保留你原本的中文输入法手感，通过「弹出暂存区 → 确认翻译预览 → 再次确认填入聊天栏」两步完成跨语言聊天。
 
 <p align="center">
   <img src="docs/assets/overview.png" alt="ChatTrans 功能全景" width="840" />
@@ -38,9 +39,9 @@
 
 ## 核心功能
 
-- **主翻译窗口（打开即用）**：
+- **主翻译窗口（一键弹出最前 · Esc 快速关闭）**：
   - 打开 App 自动弹出左右分栏翻译窗口，支持手动输入/粘贴文本、自由切换多语种与 `⇄` 互换、按 `Enter` / `⌘Enter` 翻译、一键复制译文；
-  - 顶部带打字暂存与划词翻译快捷开关，关闭主窗口后程序仍在菜单栏后台持续工作（再次打开 App 或点菜单栏「打开翻译窗口」可随时呼回）。
+  - 顶部带打字暂存与划词翻译快捷开关，关闭主窗口后程序仍在菜单栏/系统托盘后台持续工作；随时**左键点击菜单栏/托盘图标**或按 **`⌥T`（Win/Linux 为 `Alt+T`）** 可将主窗口立刻弹至最前（右键点击图标打开快捷菜单），按 **`Esc`** 即可一键关闭窗口（中文输入法组词时不误关）。
 - **翻译模式开关 · 打字即弹，不打字自动隐藏（多语种切换）**：
   - **开关开启**（热键 `⌥Space` 或菜单栏一键开启，菜单栏实时显示当前目标语种如 `EN` / `JA` / `KO`）：平时完全隐藏不挡视线；当你在聊天输入框**开始打字**时自动弹出暂存区，发完消息、删空内容、按 `Esc` 或点击别处即自动隐藏；想发下一句直接开打即可，无需重复呼出。
   - **暂存区多语种秒切**：暂存区顶部可直接下拉切换源语言与目标语言（支持英/日/韩/法/德/西/俄/意/葡/简中/繁中），也支持在暂存区内按 **`⌘1~6`** 快捷键秒切常用目标语种（切换后若已出译文会立刻重译）。
@@ -63,17 +64,24 @@
 
 ### 方式一：下载安装包（推荐）
 
-前往本仓库的 **Releases** 页面下载最新的 `ChatTrans-v*.dmg`：
+前往本仓库的 **Releases** 页面下载对应系统安装包：
 
-1. 双击打开 `.dmg`，将 `ChatTrans.app` 拖入 `Applications` 文件夹；
-2. **首次打开说明（社区自签名构建）**：
-   当前版本暂未经过 Apple Developer 公证，首次从互联网下载打开时，macOS 可能提示「无法验证开发者」或「已损坏，无法打开」。请在终端执行一次以下命令移除隔离属性后重新打开：
-   ```bash
-   xattr -cr /Applications/ChatTrans.app
-   ```
-   或在弹出提示后前往「系统设置 → 隐私与安全性」底部点击 **仍要打开**。
+- **macOS 14+（原生 Swift 版）**：下载 `ChatTrans-v*.dmg`
+  1. 双击打开 `.dmg`，将 `ChatTrans.app` 拖入 `Applications` 文件夹；
+  2. **首次打开说明（社区自签名构建）**：首次从互联网下载打开若提示「无法验证开发者」或「已损坏，无法打开」，在终端执行一次：
+     ```bash
+     xattr -cr /Applications/ChatTrans.app
+     ```
+     或在「系统设置 → 隐私与安全性」底部点击 **仍要打开**。
+- **Windows 10/11（Rust + Tauri v2 版）**：下载 `ChatTrans_*_x64-setup.exe` 或 `.msi`
+  - 直接安装运行，无需额外配置系统权限；完整支持打字即弹暂存区（Win32 低级键盘钩子 + 光标定位，完整兼容微软拼音 / 搜狗 / 微信 / 小狼毫）、划词翻译（`Alt+D`）、主窗口与托盘常驻。
+- **Linux（Rust + Tauri v2 版）**：下载 `.deb` 或 `.AppImage`
+  - **X11 桌面**：推荐安装 `xdotool` 与 `xclip`（`sudo apt install xdotool xclip`），即可享受 `PRIMARY` 零剪贴板划词与无痕自动粘贴；
+  - **Wayland 桌面**：支持 `wl-paste` 划词与系统托盘左键呼出主窗口；因 Wayland 安全模型限制 X11 全局快捷键，建议在桌面环境绑定快捷键或切换 X11 会话使用，自动粘贴可选安装 `wtype`，未安装时确认后会自动复制到剪贴板。
 
-### 方式二：从源码本地构建（无需安装 Xcode）
+### 方式二：从源码本地构建
+
+#### macOS（原生 Swift 版，无需安装 Xcode）
 
 系统要求：**macOS 14.0+** 与 macOS Command Line Tools（`xcode-select --install`）：
 
@@ -86,7 +94,17 @@ open dist/ChatTrans.app
 ./scripts/package_dmg.sh
 ```
 
-也可以将 `dist/ChatTrans.app` 直接拖入 `/Applications` 目录长期使用。
+#### Windows & Linux（`desktop/` Rust + Tauri v2 版）
+
+系统要求：**Rust stable** + **Node.js 20+**（Linux 需安装 `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev`）：
+
+```bash
+cd desktop
+npm ci
+npm run build            # 构建轻量 TypeScript 前端
+cd src-tauri && cargo test   # 运行 Rust 核心层单元测试
+cd .. && npx tauri build     # 生成 .exe/.msi（Windows）或 .deb/.AppImage（Linux）
+```
 
 ## 首次使用配置
 
@@ -113,6 +131,7 @@ open dist/ChatTrans.app
 
 | 操作 | 按键 | 说明 |
 | :--- | :--- | :--- |
+| 呼出主翻译窗口至最前 | `⌥T`（Win/Linux: `Alt+T`） / 左键点菜单栏图标 | 随时把主翻译窗口弹到当前桌面最前（右键点菜单栏图标打开快捷菜单，热键可自定义） |
 | 开关翻译模式 | `⌥Space` | 开启后打字即弹暂存区、不打字自动隐藏，关闭恢复正常输入法（可自定义） |
 | 划词翻译（全局） | `⌥D` | 任意位置选中文字按此键翻译（可自定义） |
 | 划词翻译（只读快捷） | 划选 + `Enter` | 在微信聊天记录、网页、PDF 划选后直接按 `Enter` 翻译（可在设置关闭） |
@@ -124,7 +143,7 @@ open dist/ChatTrans.app
 | 一键复制译文 | `⌘C` | 划词浮窗与主窗口未选中文本时直接复制译文（有选区时走正常复制） |
 | 清空主窗口内容 | `⌘K` | 主翻译窗口一键清空原文与译文 |
 | 换行 | `⇧Enter` | 暂存区、划词浮窗、主窗口输入换行 |
-| 暂时收起浮窗 | `Esc` | 收起当前暂存区（不关总开关）或关闭未钉住的划词浮窗 |
+| 关闭主窗口 / 收起浮窗 | `Esc` | 关闭主翻译窗口、收起当前暂存区（不关总开关）或关闭未钉住的划词浮窗（输入法组词时不触发） |
 
 ## 开发与发版
 
