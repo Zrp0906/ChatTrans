@@ -81,6 +81,6 @@ jobs:
           else
             gh release create "$TAG_NAME" "$DMG_FILE" "$SHA_FILE" \
               --title "ChatTrans $TAG_NAME" \
-              --notes-file /tmp/release-notes.md \
+              --notes "$(cat /tmp/release-notes.md)" \
               --generate-notes
           fi

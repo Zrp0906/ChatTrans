@@ -12,17 +12,43 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 echo "==> [1/4] Building release binary..."
 cd "$ROOT_DIR"
 
-ARCH_ARGS=()
 if [[ "${BUILD_UNIVERSAL:-0}" == "1" ]]; then
-    ARCH_ARGS=(--arch arm64 --arch x86_64)
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/${APP_NAME}-universal.XXXXXX")"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+
+    echo "    -> Building arm64 slice..."
+    # shellcheck disable=SC2086
+    swift build -c release --arch arm64 ${SWIFT_EXTRA_ARGS:-}
+    # shellcheck disable=SC2086
+    ARM64_SRC="$(swift build -c release --arch arm64 ${SWIFT_EXTRA_ARGS:-} --show-bin-path)/$APP_NAME"
+    if [[ ! -f "$ARM64_SRC" ]]; then
+        echo "Error: arm64 binary not found at $ARM64_SRC" >&2
+        exit 1
+    fi
+    cp "$ARM64_SRC" "$TMP_DIR/$APP_NAME-arm64"
+
+    echo "    -> Building x86_64 slice..."
+    # shellcheck disable=SC2086
+    swift build -c release --arch x86_64 ${SWIFT_EXTRA_ARGS:-}
+    # shellcheck disable=SC2086
+    X86_SRC="$(swift build -c release --arch x86_64 ${SWIFT_EXTRA_ARGS:-} --show-bin-path)/$APP_NAME"
+    if [[ ! -f "$X86_SRC" ]]; then
+        echo "Error: x86_64 binary not found at $X86_SRC" >&2
+        exit 1
+    fi
+    cp "$X86_SRC" "$TMP_DIR/$APP_NAME-x86_64"
+
+    echo "    -> Merging arm64 + x86_64 with lipo..."
+    lipo -create "$TMP_DIR/$APP_NAME-arm64" "$TMP_DIR/$APP_NAME-x86_64" -output "$TMP_DIR/$APP_NAME"
+    BIN_PATH="$TMP_DIR/$APP_NAME"
+else
+    # shellcheck disable=SC2086
+    swift build -c release ${SWIFT_EXTRA_ARGS:-}
+    # shellcheck disable=SC2086
+    BIN_DIR="$(swift build -c release ${SWIFT_EXTRA_ARGS:-} --show-bin-path)"
+    BIN_PATH="$BIN_DIR/$APP_NAME"
 fi
 
-# shellcheck disable=SC2086
-swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} ${SWIFT_EXTRA_ARGS:-}
-
-# shellcheck disable=SC2086
-BIN_DIR="$(swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} ${SWIFT_EXTRA_ARGS:-} --show-bin-path)"
-BIN_PATH="$BIN_DIR/$APP_NAME"
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Error: compiled binary not found at $BIN_PATH" >&2
     exit 1
