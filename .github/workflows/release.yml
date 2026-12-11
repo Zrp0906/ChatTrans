@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      build_universal:
+        description: "Build Universal binary (Apple Silicon + Intel)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    name: Build & Package DMG
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain info
+        run: |
+          xcode-select -p
+          swift --version
+
+      - name: Run unit tests
+        run: ./scripts/test.sh
+
+      - name: Build app and package DMG
+        env:
+          APP_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          APP_BUILD: ${{ github.run_number }}
+          BUILD_UNIVERSAL: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_universal == false) && '0' || '1' }}
+        run: ./scripts/package_dmg.sh
+
+      - name: Upload DMG artifact (manual test run)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChatTrans-DMG
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          DMG_FILE="$(ls dist/ChatTrans-*.dmg | head -n 1)"
+          SHA_FILE="${DMG_FILE}.sha256"
+          SHA_VALUE="$(awk '{print $1}' "$SHA_FILE")"
+
+          cat > /tmp/release-notes.md <<EOF
+          ## 安装说明（macOS 14+）
+
+          1. 下载下方 \`$(basename "$DMG_FILE")\` 并双击打开；
+          2. 将 \`ChatTrans.app\` 拖入 \`Applications\` 文件夹；
+          3. **首次打开提示（未公证构建）**：当前版本为社区自签名构建，首次打开若提示「无法验证开发者 / 已损坏」，请在终端执行一次：
+             \`\`\`bash
+             xattr -cr /Applications/ChatTrans.app
+             \`\`\`
+             或在「系统设置 → 隐私与安全性」底部点击「仍要打开」。
+          4. 打开后在偏好设置中填入 **DeepL API Key** 或 **有道智云应用 ID / 密钥**，并按引导开启**辅助功能权限**。
+
+          ### 校验和（SHA-256）
+          \`\`\`
+          ${SHA_VALUE}  $(basename "$DMG_FILE")
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$DMG_FILE" "$SHA_FILE" --clobber
+          else
+            gh release create "$TAG_NAME" "$DMG_FILE" "$SHA_FILE" \
+              --title "ChatTrans $TAG_NAME" \
+              --notes-file /tmp/release-notes.md \
+              --generate-notes
+          fi

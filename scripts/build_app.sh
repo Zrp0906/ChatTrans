@@ -11,11 +11,17 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 echo "==> [1/4] Building release binary..."
 cd "$ROOT_DIR"
-# shellcheck disable=SC2086
-swift build -c release ${SWIFT_EXTRA_ARGS:-}
+
+ARCH_ARGS=()
+if [[ "${BUILD_UNIVERSAL:-0}" == "1" ]]; then
+    ARCH_ARGS=(--arch arm64 --arch x86_64)
+fi
 
 # shellcheck disable=SC2086
-BIN_DIR="$(swift build -c release ${SWIFT_EXTRA_ARGS:-} --show-bin-path)"
+swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} ${SWIFT_EXTRA_ARGS:-}
+
+# shellcheck disable=SC2086
+BIN_DIR="$(swift build -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} ${SWIFT_EXTRA_ARGS:-} --show-bin-path)"
 BIN_PATH="$BIN_DIR/$APP_NAME"
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Error: compiled binary not found at $BIN_PATH" >&2
@@ -29,6 +35,14 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
+
+if [[ -n "${APP_VERSION:-}" ]]; then
+    CLEAN_VERSION="${APP_VERSION#v}"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $CLEAN_VERSION" "$CONTENTS_DIR/Info.plist"
+fi
+if [[ -n "${APP_BUILD:-}" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_BUILD" "$CONTENTS_DIR/Info.plist"
+fi
 
 echo "==> [3/4] Generating AppIcon.icns..."
 swift - "$RESOURCES_DIR/AppIcon.icns" <<'EOF'
@@ -130,8 +144,14 @@ icns.append(body)
 try icns.write(to: URL(fileURLWithPath: outputPath))
 EOF
 
-echo "==> [4/4] Ad-hoc code signing..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    echo "==> [4/4] Ad-hoc code signing..."
+    codesign --force --deep --sign - "$APP_BUNDLE"
+else
+    echo "==> [4/4] Code signing with Developer ID ($SIGN_IDENTITY)..."
+    codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+fi
 
 echo ""
 echo "✅ Built successfully: $APP_BUNDLE"

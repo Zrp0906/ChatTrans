@@ -1,8 +1,12 @@
-# ChatTrans（第一版 · 暂存区实时中译英）
+# ChatTrans
 
-一个极简的 macOS 原生菜单栏聊天翻译助手。**不替代你的系统输入法**，100% 保留你原本的中文输入法手感，通过「热键呼出暂存区 → 确认翻译 → 再次确认填入聊天栏」两步完成中译英发送。
+[![Platform](https://img.shields.io/badge/macOS-14.0%2B-blue.svg)](https://www.apple.com/macos/)
+[![Swift](https://img.shields.io/badge/Swift-6.0-orange.svg)](https://swift.org/)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-green.svg)](LICENSE)
 
-## 功能亮点（V1）
+一个极简的 macOS 原生菜单栏实时聊天翻译助手，集**打字暂存区翻译、划词浮窗翻译、独立主翻译窗口**于一体。**不替代你的系统输入法**，100% 保留你原本的中文输入法手感，通过「开始打字自动弹出暂存区 → 确认翻译预览 → 再次确认填入聊天栏」两步完成跨语言聊天。
+
+## 核心功能
 
 - **主翻译窗口（打开即用）**：
   - 打开 App 自动弹出左右分栏翻译窗口，支持手动输入/粘贴文本、自由切换多语种与 `⇄` 互换、按 `Enter` / `⌘Enter` 翻译、一键复制译文；
@@ -16,30 +20,63 @@
   - 浮窗顶部支持自由切换**源语言 / 目标语言**（中/繁/英/日/韩/法/德/西/俄/意/葡）及一键互换 `⇄`；原文区可直接编辑修改，按 **`Enter` / `⌘Enter` / `⌘R`** 重新翻译（`⇧Enter` 换行），并支持 `⌘C` 复制译文与 `📌 钉住` 浮窗。
 - **两步确认防误发**：
   - 用你自己的中文输入法正常打字（完整兼容拼音/双拼/五笔/微信/搜狗/Rime，绝不与选词空格冲突）；
-  - **第 1 次按确认键**（默认 `Enter`，可改为 `Tab` / `Space` / `⌘Enter`）→ 调用 **DeepL API** 实时翻译并预览英文；
-  - 不满意译文？直接按退格或继续打字修改中文；按 `Esc` 临时收起当前输入框暂存区；
-  - **第 2 次按确认键** → 无痕把英文填入聊天栏并自动恢复你原本的剪贴板内容。
+  - **第 1 次按确认键**（默认 `Enter`，可改为 `Tab` / `Space` / `⌘Enter`）→ 调用翻译引擎实时翻译并预览；
+  - 不满意译文？直接按退格或继续打字修改原文；按 `Esc` 临时收起当前输入框暂存区；
+  - **第 2 次按确认键** → 无痕把译文填入聊天栏并自动恢复你原本的剪贴板内容。
 - **发送方式自选**：支持「仅填入聊天栏，等我手动发送」与「填入并自动发送」（可在菜单栏、暂存区右上角或偏好设置里一键切换；手动模式下按 `⌘Enter` 也可单次直接发送）。
-- **DeepL API + 轻量内存短语缓存**：自动识别 `:fx` 结尾的 Free Key 与 Pro Key，支持偏好设置里一键测试连接；高频聊天短句走内存缓存，0ms 秒出并省额度。
+- **双专业翻译引擎（DeepL / 有道智云）+ 轻量内存短语缓存**：
+  - 支持 **DeepL API**（自动识别 `:fx` Free / Pro 端点）与 **有道智云翻译 API v3**（SHA-256 签名，国内直连快，查单词附带音标与词典释义）；
+  - 可在菜单栏、偏好设置、主窗口、划词浮窗及暂存区一键切换引擎并对比译文；高频短句走本地分引擎内存缓存，0ms 秒出并省额度。
 
-## 构建与运行
+## 安装方式
 
-无需安装 Xcode，使用 macOS 自带的 Swift 工具链即可一键打包：
+### 方式一：下载安装包（推荐）
+
+前往本仓库的 **Releases** 页面下载最新的 `ChatTrans-v*.dmg`：
+
+1. 双击打开 `.dmg`，将 `ChatTrans.app` 拖入 `Applications` 文件夹；
+2. **首次打开说明（社区自签名构建）**：
+   当前版本暂未经过 Apple Developer 公证，首次从互联网下载打开时，macOS 可能提示「无法验证开发者」或「已损坏，无法打开」。请在终端执行一次以下命令移除隔离属性后重新打开：
+   ```bash
+   xattr -cr /Applications/ChatTrans.app
+   ```
+   或在弹出提示后前往「系统设置 → 隐私与安全性」底部点击 **仍要打开**。
+
+### 方式二：从源码本地构建（无需安装 Xcode）
+
+系统要求：**macOS 14.0+** 与 macOS Command Line Tools（`xcode-select --install`）：
 
 ```bash
-chmod +x scripts/build_app.sh
+# 构建 .app
 ./scripts/build_app.sh
 open dist/ChatTrans.app
+
+# 或打包可分发的 .dmg（含 SHA-256 校验文件）
+./scripts/package_dmg.sh
 ```
 
-也可以将 `dist/ChatTrans.app` 拖入 `/Applications` 目录长期使用。
+也可以将 `dist/ChatTrans.app` 直接拖入 `/Applications` 目录长期使用。
 
 ## 首次使用配置
 
-1. **填写 DeepL API Key**：首次启动会自动打开偏好设置（或点击顶部菜单栏图标 → `偏好设置...`），粘贴你的 DeepL API Key 并点击 **测试连接**。
-2. **开启辅助功能权限**：在偏好设置底部点击 **前往授权**，在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 `ChatTrans`。该纯本地权限用于：
-   - 读取当前聊天输入框 / 光标位置，让暂存区准确跟随；
-   - 将确认后的译文自动填入聊天栏（及可选自动发送）。
+1. **填写翻译引擎密钥**：
+   首次启动会自动打开偏好设置（或点击顶部菜单栏图标 → `偏好设置...`），任选其一（或同时配置）并点击 **测试连接**：
+   - **DeepL**：粘贴 DeepL API Key（以 `:fx` 结尾自动使用 Free 端点，其余使用 Pro 端点）；
+   - **有道智云**：填写有道智云控制台创建的「文本翻译」应用 ID（AppKey）与应用密钥（AppSecret）。
+2. **开启辅助功能权限**：
+   在偏好设置底部点击 **前往授权**，在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 `ChatTrans`。该纯本地权限用于：
+   - 感知聊天输入框焦点与光标位置，实现打字即弹与准确跟随；
+   - 将确认后的译文自动填入聊天栏（及可选自动发送）与支持划词翻译。
+
+> **为什么没有上架 Mac App Store？**
+> Mac App Store 强制要求应用运行在 App Sandbox 沙盒中，禁止跨应用辅助功能探测、全局按键拦截与自动填入。为了完整保留「打字即弹、不替换原输入法、无痕填入」的核心体验，ChatTrans 采用与 Easydict 类似的 **GitHub 开源独立分发**路线。
+
+## 隐私与安全
+
+- **无中转服务器**：所有翻译请求由本机直连你配置的官方 DeepL / 有道智云 API，不经过任何第三方中转，不收集统计或上报聊天内容；
+- **密码框保护**：系统级密码输入框（`AXSecureTextField`）自动跳过，绝不拦截输入；
+- **本地权限存储**：配置文件仅保存在本机 `~/Library/Application Support/ChatTrans/config.json`（文件权限 `0600`，仅当前用户可读）；
+- **剪贴板无痕恢复**：上屏粘贴后自动还原你原本的剪贴板内容。
 
 ## 默认快捷键
 
@@ -54,8 +91,34 @@ open dist/ChatTrans.app
 | 单次填入并直接发送 | `⌘Enter` | 译文预览态下生效 |
 | 暂时收起当前暂存区 | `Esc` | 不关闭总开关，仅临时退回原输入框（换输入框后重新弹出） |
 
-## 运行单元测试
+## 开发与发版
 
 ```bash
+# 运行单元测试（Swift Testing）
 ./scripts/test.sh
+
+# 本地构建 .app
+./scripts/build_app.sh
+
+# 本地构建通用二进制（Apple Silicon + Intel）并打包 .dmg
+BUILD_UNIVERSAL=1 ./scripts/package_dmg.sh
 ```
+
+**自动发版（GitHub Actions）**：推送以 `v` 开头的版本标签即可自动运行测试、打包 Universal `.dmg` 与 `.sha256` 并创建 GitHub Release：
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+## 路线图（Roadmap）
+
+- [ ] 接入 Apple Developer ID 签名与苹果官方公证（Notarization），消除首次打开安全拦截
+- [ ] 将 API 密钥迁入 macOS Keychain 钥匙串存储
+- [ ] 集成 Sparkle 实现应用内自动检查更新
+- [ ] 提供 Homebrew Cask 安装支持（`brew install --cask chattrans`）
+- [ ] 开机自启与按应用黑白名单设置
+
+## 开源协议
+
+本项目基于 **[GNU General Public License v3.0](LICENSE)** 开源。
