@@ -8,6 +8,7 @@ public final class ModeToastController {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private var hideWorkItem: DispatchWorkItem?
+    private var showGeneration: UInt64 = 0
 
     public init() {
         panel = NSPanel(
@@ -26,7 +27,7 @@ public final class ModeToastController {
 
         effectView.material = .hudWindow
         effectView.blendingMode = .behindWindow
-        effectView.state = .active
+        effectView.state = .inactive
         effectView.wantsLayer = true
         effectView.layer?.cornerRadius = 19
         effectView.layer?.masksToBounds = true
@@ -56,6 +57,8 @@ public final class ModeToastController {
 
     public func show(enabled: Bool) {
         hideWorkItem?.cancel()
+        showGeneration &+= 1
+        let gen = showGeneration
 
         if enabled {
             iconView.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
@@ -78,16 +81,20 @@ public final class ModeToastController {
             panel.setFrame(NSRect(x: round(x), y: round(y), width: width, height: height), display: true)
         }
 
+        effectView.state = .active
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
 
         let work = DispatchWorkItem { [weak self] in
+            guard let self, self.showGeneration == gen else { return }
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.2
-                self?.panel.animator().alphaValue = 0
-            } completionHandler: {
+                self.panel.animator().alphaValue = 0
+            } completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
-                    self?.panel.orderOut(nil)
+                    guard let self, self.showGeneration == gen else { return }
+                    self.effectView.state = .inactive
+                    self.panel.orderOut(nil)
                 }
             }
         }

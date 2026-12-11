@@ -31,7 +31,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
     // Right card (Translated output)
     private let resultCard = NSView()
     private let resultHeaderLabel = NSTextField(labelWithString: "译文")
-    private let engineButton = NSButton(title: "DeepL", target: nil, action: nil)
+    private let enginePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let detectedLabel = NSTextField(labelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
@@ -43,6 +43,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
 
     private let sourceLanguages: [DeepLLanguage] = DeepLLanguage.allCases
     private let targetLanguages: [DeepLLanguage] = DeepLLanguage.targetLanguages
+    private let engines: [TranslationEngine] = TranslationEngine.allCases
     private var selectedSource: DeepLLanguage = .auto
     private var selectedTarget: DeepLLanguage = .en
     private var activeEngine: TranslationEngine = ConfigStore.shared.config.activeEngine
@@ -50,6 +51,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
 
     private var currentTranslatedText = ""
     private var translationTask: Task<Void, Never>?
+    private var requestGeneration: UInt64 = 0
     private var configObserverID: UUID?
 
     public var onToggleTranslationMode: (() -> Void)?
@@ -111,6 +113,9 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         }
         win.onClearShortcut = { [weak self] in
             self?.clearAll()
+        }
+        win.onCycleEngineShortcut = { [weak self] in
+            self?.cycleEngine()
         }
         win.onCopyResultShortcut = { [weak self] in
             guard let self else { return false }
@@ -309,20 +314,28 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         resultHeaderLabel.textColor = .secondaryLabelColor
         resultHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        engineButton.bezelStyle = .recessed
-        engineButton.isBordered = true
-        engineButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        engineButton.target = self
-        engineButton.action = #selector(switchEngineClicked)
-        engineButton.toolTip = "点击切换翻译引擎（DeepL / 有道）并立即重译"
-        engineButton.translatesAutoresizingMaskIntoConstraints = false
+        enginePopup.controlSize = .small
+        enginePopup.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        enginePopup.bezelStyle = .recessed
+        enginePopup.isBordered = true
+        enginePopup.removeAllItems()
+        for engine in engines {
+            enginePopup.addItem(withTitle: engine.shortName)
+        }
+        enginePopup.target = self
+        enginePopup.action = #selector(engineChanged)
+        enginePopup.toolTip = "切换翻译引擎（DeepL / 有道，快捷键 ⌘E）"
+        enginePopup.translatesAutoresizingMaskIntoConstraints = false
 
         detectedLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         detectedLabel.textColor = .tertiaryLabelColor
+        detectedLabel.lineBreakMode = .byTruncatingTail
+        detectedLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         detectedLabel.translatesAutoresizingMaskIntoConstraints = false
 
         metaLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         metaLabel.textColor = .tertiaryLabelColor
+        metaLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         metaLabel.translatesAutoresizingMaskIntoConstraints = false
 
         spinner.style = .spinning
@@ -375,7 +388,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         resultFooterHint.translatesAutoresizingMaskIntoConstraints = false
 
         resultCard.addSubview(resultHeaderLabel)
-        resultCard.addSubview(engineButton)
+        resultCard.addSubview(enginePopup)
         resultCard.addSubview(detectedLabel)
         resultCard.addSubview(metaLabel)
         resultCard.addSubview(spinner)
@@ -436,15 +449,16 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
             resultHeaderLabel.topAnchor.constraint(equalTo: resultCard.topAnchor, constant: 10),
             resultHeaderLabel.leadingAnchor.constraint(equalTo: resultCard.leadingAnchor, constant: 12),
 
-            engineButton.leadingAnchor.constraint(equalTo: resultHeaderLabel.trailingAnchor, constant: 8),
-            engineButton.centerYAnchor.constraint(equalTo: resultHeaderLabel.centerYAnchor),
-            engineButton.heightAnchor.constraint(equalToConstant: 20),
+            enginePopup.leadingAnchor.constraint(equalTo: resultHeaderLabel.trailingAnchor, constant: 8),
+            enginePopup.centerYAnchor.constraint(equalTo: resultHeaderLabel.centerYAnchor),
+            enginePopup.heightAnchor.constraint(equalToConstant: 21),
 
-            detectedLabel.leadingAnchor.constraint(equalTo: engineButton.trailingAnchor, constant: 6),
+            detectedLabel.leadingAnchor.constraint(equalTo: enginePopup.trailingAnchor, constant: 6),
             detectedLabel.centerYAnchor.constraint(equalTo: resultHeaderLabel.centerYAnchor),
 
             metaLabel.leadingAnchor.constraint(equalTo: detectedLabel.trailingAnchor, constant: 6),
             metaLabel.centerYAnchor.constraint(equalTo: resultHeaderLabel.centerYAnchor),
+            metaLabel.trailingAnchor.constraint(lessThanOrEqualTo: copyButton.leadingAnchor, constant: -6),
 
             spinner.leadingAnchor.constraint(equalTo: detectedLabel.trailingAnchor, constant: 6),
             spinner.centerYAnchor.constraint(equalTo: resultHeaderLabel.centerYAnchor),
@@ -518,7 +532,9 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
     private func applyConfig(_ cfg: AppConfig) {
         sourceTextView.confirmKey = cfg.confirmKey
         activeEngine = cfg.activeEngine
-        engineButton.title = cfg.activeEngine.shortName
+        if let eIdx = engines.firstIndex(of: cfg.activeEngine) {
+            enginePopup.selectItem(at: eIdx)
+        }
 
         stagingToggleButton.title = cfg.isTranslationModeEnabled ? "● 打字暂存: 开" : "○ 打字暂存: 关"
         stagingToggleButton.contentTintColor = cfg.isTranslationModeEnabled ? .systemGreen : .secondaryLabelColor
@@ -550,20 +566,25 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         let text = sourceTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             translationTask?.cancel()
+            requestGeneration &+= 1
             spinner.stopAnimation(nil)
             currentTranslatedText = ""
             resultTextView.string = ""
             metaLabel.stringValue = ""
-            detectedLabel.stringValue = "DeepL"
+            detectedLabel.stringValue = ""
             return
         }
 
         translationTask?.cancel()
+        requestGeneration &+= 1
+        let gen = requestGeneration
         currentTranslatedText = ""
         copyButton.title = "复制译文"
         fixKeyButton.isHidden = true
         metaLabel.stringValue = ""
-        engineButton.title = activeEngine.shortName
+        if let eIdx = engines.firstIndex(of: activeEngine) {
+            enginePopup.selectItem(at: eIdx)
+        }
         detectedLabel.stringValue = "翻译中..."
         resultTextView.textColor = .secondaryLabelColor
         resultTextView.string = "正在翻译..."
@@ -582,7 +603,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
                     overrideEngine: engine,
                     bypassCache: bypassCache
                 )
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.requestGeneration == gen else { return }
                 self.spinner.stopAnimation(nil)
                 self.currentTranslatedText = output.translatedText
                 self.lastDetectedLanguage = output.detectedLanguage
@@ -598,7 +619,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
             } catch is CancellationError {
                 return
             } catch {
-                guard let self else { return }
+                guard let self, self.requestGeneration == gen else { return }
                 self.spinner.stopAnimation(nil)
                 self.currentTranslatedText = ""
                 self.detectedLabel.stringValue = ""
@@ -631,12 +652,13 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
 
     private func clearAll() {
         translationTask?.cancel()
+        requestGeneration &+= 1
         spinner.stopAnimation(nil)
         sourceTextView.string = ""
         resultTextView.string = ""
         currentTranslatedText = ""
         metaLabel.stringValue = ""
-        detectedLabel.stringValue = "DeepL"
+        detectedLabel.stringValue = ""
         updateSourceMetadata("")
         window?.makeFirstResponder(sourceTextView)
     }
@@ -693,11 +715,25 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
         window?.makeFirstResponder(sourceTextView)
     }
 
-    @objc private func switchEngineClicked() {
+    @objc private func engineChanged() {
+        let idx = enginePopup.indexOfSelectedItem
+        guard idx >= 0 && idx < engines.count else { return }
+        let chosen = engines[idx]
+        ConfigStore.shared.update { $0.activeEngine = chosen }
+        activeEngine = chosen
+        if !sourceTextView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            performTranslation(bypassCache: false)
+        }
+        window?.makeFirstResponder(sourceTextView)
+    }
+
+    private func cycleEngine() {
         let next = activeEngine.next
         ConfigStore.shared.update { $0.activeEngine = next }
         activeEngine = next
-        engineButton.title = next.shortName
+        if let eIdx = engines.firstIndex(of: next) {
+            enginePopup.selectItem(at: eIdx)
+        }
         if !sourceTextView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             performTranslation(bypassCache: false)
         }
@@ -733,6 +769,7 @@ public final class MainTranslatorWindowController: NSObject, NSWindowDelegate {
 final class MainTranslatorWindow: NSWindow {
     var onRetranslateShortcut: (() -> Void)?
     var onClearShortcut: (() -> Void)?
+    var onCycleEngineShortcut: (() -> Void)?
     var onCopyResultShortcut: (() -> Bool)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -745,6 +782,10 @@ final class MainTranslatorWindow: NSWindow {
         }
         if mods == [.command], event.charactersIgnoringModifiers?.lowercased() == "r" {
             onRetranslateShortcut?()
+            return true
+        }
+        if mods == [.command], event.charactersIgnoringModifiers?.lowercased() == "e" {
+            onCycleEngineShortcut?()
             return true
         }
         if mods == [.command], event.charactersIgnoringModifiers?.lowercased() == "k" {

@@ -13,6 +13,7 @@ public final class HotkeyManager {
     public static let shared = HotkeyManager()
 
     private var hotKeyRefs: [HotkeySlot: EventHotKeyRef] = [:]
+    private var registeredSpecs: [HotkeySlot: HotkeySpec] = [:]
     private var handlers: [HotkeySlot: () -> Void] = [:]
     private var eventHandlerRef: EventHandlerRef?
 
@@ -32,9 +33,34 @@ public final class HotkeyManager {
 
     @discardableResult
     public func register(_ spec: HotkeySpec, for slot: HotkeySlot, handler: @escaping () -> Void) -> Bool {
+        let previousSpec = registeredSpecs[slot]
+        let previousHandler = handlers[slot]
+
+        // Already registered with this exact shortcut: just refresh handler
+        if previousSpec == spec, hotKeyRefs[slot] != nil {
+            handlers[slot] = handler
+            return true
+        }
+
         handlers[slot] = handler
         unregister(slot)
 
+        if registerCarbonHotKey(spec, for: slot) {
+            registeredSpecs[slot] = spec
+            return true
+        }
+
+        // Roll back cleanly so a failed hotkey edit NEVER kills the previously working shortcut!
+        if let previousSpec, let previousHandler {
+            handlers[slot] = previousHandler
+            if registerCarbonHotKey(previousSpec, for: slot) {
+                registeredSpecs[slot] = previousSpec
+            }
+        }
+        return false
+    }
+
+    private func registerCarbonHotKey(_ spec: HotkeySpec, for slot: HotkeySlot) -> Bool {
         var carbonMods: UInt32 = 0
         if (spec.modifiers & HotkeySpec.cmdMask) != 0 { carbonMods |= UInt32(cmdKey) }
         if (spec.modifiers & HotkeySpec.shiftMask) != 0 { carbonMods |= UInt32(shiftKey) }
@@ -63,6 +89,7 @@ public final class HotkeyManager {
         if let ref = hotKeyRefs.removeValue(forKey: slot) {
             UnregisterEventHotKey(ref)
         }
+        registeredSpecs.removeValue(forKey: slot)
     }
 
     public func unregisterAll() {

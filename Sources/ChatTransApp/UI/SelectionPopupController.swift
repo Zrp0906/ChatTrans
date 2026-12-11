@@ -109,6 +109,7 @@ final class SelectionPopupPanel: NSPanel {
     var onEscapePressed: (() -> Void)?
     var onCopyShortcut: (() -> Bool)?
     var onRetranslateShortcut: (() -> Void)?
+    var onCycleEngineShortcut: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -131,6 +132,10 @@ final class SelectionPopupPanel: NSPanel {
         }
         if mods == [.command], event.charactersIgnoringModifiers?.lowercased() == "r" {
             onRetranslateShortcut?()
+            return true
+        }
+        if mods == [.command], event.charactersIgnoringModifiers?.lowercased() == "e" {
+            onCycleEngineShortcut?()
             return true
         }
         if mods == [.command], event.charactersIgnoringModifiers?.lowercased() == "c" {
@@ -164,7 +169,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
     private let sourceTextView = PopupSourceTextView.make(frame: NSRect(x: 0, y: 0, width: 400, height: 48))
 
     // Middle status + action bar
-    private let engineButton = NSButton(title: "DeepL", target: nil, action: nil)
+    private let enginePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let statusLabel = NSTextField(labelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
@@ -176,18 +181,20 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
     private let accentBar = NSView()
     private let resultScrollView = NSScrollView()
     private let resultTextView = NSTextView()
-    private let fixKeyButton = NSButton(title: "填写 API Key", target: nil, action: nil)
+    private let fixKeyButton = NSButton(title: "去配置密钥", target: nil, action: nil)
 
     // Footer
     private let footerDivider = NSBox()
-    private let hintLabel = NSTextField(labelWithString: "Enter / ⌘Enter 重新翻译 · ⇧Enter 换行 · ⌘C 复制译文 · Esc 关闭")
+    private let hintLabel = NSTextField(labelWithString: "Enter 重译 · ⌘E 切引擎 · ⌘C 复制译文 · Esc 关闭")
 
     private var sourceHeightConstraint: NSLayoutConstraint!
     private var resultHeightConstraint: NSLayoutConstraint!
+    private var resultScrollTrailingConstraint: NSLayoutConstraint!
 
-    private let panelWidth: CGFloat = 446
+    private let panelWidth: CGFloat = 456
     private let sourceLanguages: [DeepLLanguage] = DeepLLanguage.allCases
     private let targetLanguages: [DeepLLanguage] = DeepLLanguage.targetLanguages
+    private let engines: [TranslationEngine] = TranslationEngine.allCases
 
     private var selectedSource: DeepLLanguage = .auto
     private var selectedTarget: DeepLLanguage = .zhHans
@@ -198,10 +205,12 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
     private var isOpeningPopupMenu = false
     private var currentTranslatedText = ""
     private var translationTask: Task<Void, Never>?
+    private var requestGeneration: UInt64 = 0
     private var previousApp: NSRunningApplication?
     private var configObserverID: UUID?
 
     public var onOpenSettings: (() -> Void)?
+    public var onVisibilityChanged: ((_ isVisible: Bool) -> Void)?
 
     public override init() {
         self.panel = SelectionPopupPanel(
@@ -222,7 +231,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
                 self.sourceTextView.confirmKey = cfg.confirmKey
                 if !self.panel.isVisible {
                     self.activeEngine = cfg.activeEngine
-                    self.engineButton.title = cfg.activeEngine.shortName
+                    self.syncEnginePopup()
                 }
             }
         }
@@ -253,7 +262,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         selectedSource = inferred.sourceLanguage
         selectedTarget = inferred.targetLanguage
         activeEngine = ConfigStore.shared.config.activeEngine
-        engineButton.title = activeEngine.shortName
+        syncEnginePopup()
         lastDetectedLanguage = nil
         syncLanguagePopups()
 
@@ -263,8 +272,10 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
 
         let initialSize = NSSize(width: panelWidth, height: computeDesiredHeight())
         let frame = popupFrame(for: initialSize, near: screenPoint)
+        visualEffect.state = .active
         panel.setFrame(frame, display: true)
 
+        onVisibilityChanged?(true)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(sourceTextView)
@@ -275,9 +286,15 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
     public func dismiss(restorePreviousApp: Bool = false) {
         translationTask?.cancel()
         translationTask = nil
+        requestGeneration &+= 1
         isPinned = false
         updatePinAppearance()
+        let wasVisible = panel.isVisible
+        visualEffect.state = .inactive
         panel.orderOut(nil)
+        if wasVisible {
+            onVisibilityChanged?(false)
+        }
 
         if restorePreviousApp, let app = previousApp, !app.isTerminated {
             if #available(macOS 14.0, *) {
@@ -304,11 +321,14 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         }
 
         translationTask?.cancel()
+        requestGeneration &+= 1
+        let gen = requestGeneration
         currentTranslatedText = ""
         copyButton.title = "复制"
         fixKeyButton.isHidden = true
+        resultScrollTrailingConstraint.constant = -12
         metaLabel.stringValue = ""
-        engineButton.title = activeEngine.shortName
+        syncEnginePopup()
         statusLabel.stringValue = "翻译中..."
         resultTextView.textColor = .secondaryLabelColor
         resultTextView.string = "正在翻译..."
@@ -328,7 +348,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
                     overrideEngine: engine,
                     bypassCache: bypassCache
                 )
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.requestGeneration == gen else { return }
                 self.spinner.stopAnimation(nil)
                 self.currentTranslatedText = output.translatedText
                 self.lastDetectedLanguage = output.detectedLanguage
@@ -342,17 +362,22 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
                 self.metaLabel.stringValue = output.fromCache ? "⚡ 缓存" : "\(output.latencyMs)ms"
                 self.renderResult(output)
                 self.fixKeyButton.isHidden = true
+                self.resultScrollTrailingConstraint.constant = -12
                 self.resizeKeepingTopAnchored()
             } catch is CancellationError {
                 return
             } catch {
-                guard let self else { return }
+                guard let self, self.requestGeneration == gen else { return }
                 self.spinner.stopAnimation(nil)
                 self.currentTranslatedText = ""
                 self.statusLabel.stringValue = ""
                 self.resultTextView.textColor = .systemOrange
                 self.resultTextView.string = error.localizedDescription
-                self.fixKeyButton.isHidden = ConfigStore.shared.config.isEngineConfigured(engine)
+                let msg = error.localizedDescription
+                let showFix = !ConfigStore.shared.config.isEngineConfigured(engine)
+                    || msg.contains("403") || msg.contains("[108]") || msg.contains("[110]") || msg.contains("[202]") || msg.contains("密钥") || msg.contains("API Key")
+                self.fixKeyButton.isHidden = !showFix
+                self.resultScrollTrailingConstraint.constant = showFix ? -108 : -12
                 self.resizeKeepingTopAnchored()
             }
         }
@@ -404,6 +429,9 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         panel.onRetranslateShortcut = { [weak self] in
             self?.performTranslation(bypassCache: false)
         }
+        panel.onCycleEngineShortcut = { [weak self] in
+            self?.cycleEngine()
+        }
         panel.onCopyShortcut = { [weak self] in
             guard let self else { return false }
             // Preserve normal Cmd+C if user explicitly highlighted text in either box
@@ -423,7 +451,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
     private func setupViews() {
         visualEffect.material = .popover
         visualEffect.blendingMode = .behindWindow
-        visualEffect.state = .active
+        visualEffect.state = .inactive
         visualEffect.wantsLayer = true
         visualEffect.layer?.cornerRadius = 14
         visualEffect.layer?.masksToBounds = true
@@ -499,20 +527,17 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         let actionBar = NSView()
         actionBar.translatesAutoresizingMaskIntoConstraints = false
 
-        engineButton.bezelStyle = .recessed
-        engineButton.isBordered = true
-        engineButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        engineButton.target = self
-        engineButton.action = #selector(switchEngineClicked)
-        engineButton.toolTip = "点击切换翻译引擎（DeepL / 有道）并立即重译"
-        engineButton.translatesAutoresizingMaskIntoConstraints = false
+        configureEnginePopup(enginePopup, action: #selector(engineChanged))
 
         statusLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         metaLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
         metaLabel.textColor = .tertiaryLabelColor
+        metaLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         metaLabel.translatesAutoresizingMaskIntoConstraints = false
 
         spinner.style = .spinning
@@ -536,7 +561,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         copyButton.toolTip = "复制译文（⌘C）"
         copyButton.translatesAutoresizingMaskIntoConstraints = false
 
-        actionBar.addSubview(engineButton)
+        actionBar.addSubview(enginePopup)
         actionBar.addSubview(statusLabel)
         actionBar.addSubview(metaLabel)
         actionBar.addSubview(spinner)
@@ -598,6 +623,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
 
         sourceHeightConstraint = sourceBox.heightAnchor.constraint(equalToConstant: 52)
         resultHeightConstraint = resultScrollView.heightAnchor.constraint(equalToConstant: 52)
+        resultScrollTrailingConstraint = resultScrollView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor, constant: -12)
 
         NSLayoutConstraint.activate([
             // Header
@@ -646,15 +672,16 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
             actionBar.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor, constant: -12),
             actionBar.heightAnchor.constraint(equalToConstant: 22),
 
-            engineButton.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor),
-            engineButton.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
-            engineButton.heightAnchor.constraint(equalToConstant: 20),
+            enginePopup.leadingAnchor.constraint(equalTo: actionBar.leadingAnchor),
+            enginePopup.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
+            enginePopup.heightAnchor.constraint(equalToConstant: 21),
 
-            statusLabel.leadingAnchor.constraint(equalTo: engineButton.trailingAnchor, constant: 6),
+            statusLabel.leadingAnchor.constraint(equalTo: enginePopup.trailingAnchor, constant: 6),
             statusLabel.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
 
             metaLabel.leadingAnchor.constraint(equalTo: statusLabel.trailingAnchor, constant: 6),
             metaLabel.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
+            metaLabel.trailingAnchor.constraint(lessThanOrEqualTo: translateButton.leadingAnchor, constant: -6),
 
             spinner.leadingAnchor.constraint(equalTo: statusLabel.trailingAnchor, constant: 6),
             spinner.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
@@ -674,7 +701,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
             // Result area
             resultScrollView.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: 5),
             resultScrollView.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 8),
-            resultScrollView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor, constant: -12),
+            resultScrollTrailingConstraint,
             resultHeightConstraint,
 
             accentBar.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor, constant: 14),
@@ -724,6 +751,42 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
                 name: NSMenu.didEndTrackingNotification,
                 object: menu
             )
+        }
+    }
+
+    private func configureEnginePopup(_ popup: NSPopUpButton, action: Selector) {
+        popup.controlSize = .small
+        popup.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        popup.bezelStyle = .recessed
+        popup.isBordered = true
+        popup.removeAllItems()
+        for engine in engines {
+            popup.addItem(withTitle: engine.shortName)
+        }
+        popup.target = self
+        popup.action = action
+        popup.toolTip = "切换翻译引擎（DeepL / 有道，快捷键 ⌘E）"
+        popup.translatesAutoresizingMaskIntoConstraints = false
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(popupMenuWillOpen),
+            name: NSPopUpButton.willPopUpNotification,
+            object: popup
+        )
+        if let menu = popup.menu {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(popupMenuDidClose),
+                name: NSMenu.didEndTrackingNotification,
+                object: menu
+            )
+        }
+    }
+
+    private func syncEnginePopup() {
+        if let idx = engines.firstIndex(of: activeEngine) {
+            enginePopup.selectItem(at: idx)
         }
     }
 
@@ -798,9 +861,21 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
         panel.makeFirstResponder(sourceTextView)
     }
 
-    @objc private func switchEngineClicked() {
-        activeEngine = activeEngine.next
-        engineButton.title = activeEngine.shortName
+    @objc private func engineChanged() {
+        let idx = enginePopup.indexOfSelectedItem
+        guard idx >= 0 && idx < engines.count else { return }
+        let chosen = engines[idx]
+        activeEngine = chosen
+        ConfigStore.shared.update { $0.activeEngine = chosen }
+        performTranslation(bypassCache: false)
+        panel.makeFirstResponder(sourceTextView)
+    }
+
+    private func cycleEngine() {
+        let next = activeEngine.next
+        activeEngine = next
+        ConfigStore.shared.update { $0.activeEngine = next }
+        syncEnginePopup()
         performTranslation(bypassCache: false)
         panel.makeFirstResponder(sourceTextView)
     }
@@ -863,13 +938,20 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
     }
 
     private func computeResultHeight() -> CGFloat {
-        let textWidth = panelWidth - 42
+        let trailingInset = abs(resultScrollTrailingConstraint.constant)
+        let textWidth = max(180, panelWidth - 25 - trailingInset - 8)
+        if let lm = resultTextView.layoutManager, let tc = resultTextView.textContainer {
+            tc.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+            lm.ensureLayout(for: tc)
+            let used = lm.usedRect(for: tc).height + resultTextView.textContainerInset.height * 2 + 8
+            return min(max(ceil(used), 48), 240)
+        }
         let resRect = (resultTextView.string as NSString).boundingRect(
-            with: NSSize(width: textWidth, height: 220),
+            with: NSSize(width: textWidth, height: 240),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .medium)]
         )
-        return min(max(ceil(resRect.height) + 18, 48), 220)
+        return min(max(ceil(resRect.height) + 18, 48), 240)
     }
 
     private func computeDesiredHeight() -> CGFloat {

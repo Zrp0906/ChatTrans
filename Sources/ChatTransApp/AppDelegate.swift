@@ -108,6 +108,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.triggerSelectionTranslation()
         }
 
+        // Tab / Escape in external apps -> trigger debounced focus re-check without a duplicate global key monitor
+        tap.onFocusNavKeyPressed = { [weak self] in
+            self?.focusMonitor?.scheduleDebouncedEvaluation(delay: 0.055)
+        }
+
         selMonitor.onSelectionEnterArmedChanged = { [weak self] armed in
             guard let self else { return }
             let cfg = ConfigStore.shared.config
@@ -126,6 +131,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         staging.onReadyForKeyReplay = { [weak tap] in
             tap?.flushAndReplayBufferedKeys()
         }
+        staging.onCancelHandoff = { [weak tap] in
+            tap?.cancelHandoff()
+        }
 
         staging.onVisibilityChanged = { [weak self] isVisible in
             guard let self else { return }
@@ -133,10 +141,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.typingTap?.setArmed(false)
                 self.typingTap?.setSelectionEnterArmed(false)
             } else {
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 80_000_000)
-                    self?.focusMonitor?.evaluateNow()
-                }
+                self.focusMonitor?.scheduleDebouncedEvaluation(delay: 0.08)
             }
         }
 
@@ -153,6 +158,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         selectionPopup.onOpenSettings = { [weak settings] in
             settings?.show()
+        }
+        selectionPopup.onVisibilityChanged = { [weak self] isVisible in
+            guard let self else { return }
+            if isVisible {
+                self.typingTap?.setArmed(false)
+                self.typingTap?.setSelectionEnterArmed(false)
+            } else {
+                self.focusMonitor?.scheduleDebouncedEvaluation(delay: 0.06)
+            }
         }
 
         let statusBar = StatusBarController()

@@ -12,6 +12,9 @@ public final class StatusBarController: NSObject {
     private let toggleSelectionItem = NSMenuItem(title: "划词翻译", action: #selector(toggleSelectionClicked), keyEquivalent: "")
     private let engineDeepLItem = NSMenuItem(title: "DeepL API", action: #selector(selectDeepLEngine), keyEquivalent: "")
     private let engineYoudaoItem = NSMenuItem(title: "有道智云翻译", action: #selector(selectYoudaoEngine), keyEquivalent: "")
+    private let targetLanguageMenuItem = NSMenuItem(title: "暂存目标语言", action: nil, keyEquivalent: "")
+    private let targetLanguageSubmenu = NSMenu(title: "暂存目标语言")
+    private var targetLanguageItems: [DeepLLanguage: NSMenuItem] = [:]
     private let insertOnlyItem = NSMenuItem(title: "仅填入聊天栏（等我手动发）", action: #selector(selectInsertOnly), keyEquivalent: "")
     private let insertAndSendItem = NSMenuItem(title: "填入并自动发送", action: #selector(selectInsertAndSend), keyEquivalent: "")
     private let permissionItem = NSMenuItem(title: "辅助功能权限", action: #selector(permissionClicked), keyEquivalent: "")
@@ -64,6 +67,19 @@ public final class StatusBarController: NSObject {
         menu.addItem(engineYoudaoItem)
         menu.addItem(.separator())
 
+        targetLanguageSubmenu.removeAllItems()
+        targetLanguageItems.removeAll()
+        for lang in DeepLLanguage.targetLanguages {
+            let item = NSMenuItem(title: "\(lang.displayName)（\(lang.shortName)）", action: #selector(selectTargetLanguage(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = lang.rawValue
+            targetLanguageSubmenu.addItem(item)
+            targetLanguageItems[lang] = item
+        }
+        targetLanguageMenuItem.submenu = targetLanguageSubmenu
+        menu.addItem(targetLanguageMenuItem)
+        menu.addItem(.separator())
+
         let deliveryHeader = NSMenuItem(title: "确认上屏方式", action: nil, keyEquivalent: "")
         deliveryHeader.isEnabled = false
         menu.addItem(deliveryHeader)
@@ -89,10 +105,10 @@ public final class StatusBarController: NSObject {
                 button.image = symbol
             }
             button.imagePosition = .imageLeading
-            button.title = enabled ? " EN" : ""
+            button.title = enabled ? " \(config.stagingTargetLanguage.shortName)" : ""
             button.alphaValue = enabled ? 1.0 : 0.6
             button.toolTip = enabled
-                ? "ChatTrans 翻译模式已开启（开始打字时弹出，\(config.triggerHotkey.displayString) 关闭）"
+                ? "ChatTrans 翻译模式已开启（目标：\(config.stagingTargetLanguage.displayName)，\(config.triggerHotkey.displayString) 关闭）"
                 : "ChatTrans 翻译模式已关闭（正常输入法，\(config.triggerHotkey.displayString) 开启）"
         }
 
@@ -111,6 +127,11 @@ public final class StatusBarController: NSObject {
 
         engineDeepLItem.state = (config.activeEngine == .deepl) ? .on : .off
         engineYoudaoItem.state = (config.activeEngine == .youdao) ? .on : .off
+
+        targetLanguageMenuItem.title = "暂存目标语言：\(config.stagingTargetLanguage.displayName)"
+        for (lang, item) in targetLanguageItems {
+            item.state = (lang == config.stagingTargetLanguage) ? .on : .off
+        }
 
         insertOnlyItem.state = (config.deliveryMode == .insertOnly) ? .on : .off
         insertAndSendItem.state = (config.deliveryMode == .insertAndSend) ? .on : .off
@@ -140,6 +161,12 @@ public final class StatusBarController: NSObject {
 
     @objc private func selectYoudaoEngine() {
         ConfigStore.shared.update { $0.activeEngine = .youdao }
+    }
+
+    @objc private func selectTargetLanguage(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let lang = DeepLLanguage(rawValue: raw) else { return }
+        ConfigStore.shared.update { $0.stagingTargetLanguage = lang }
     }
 
     @objc private func selectInsertOnly() {

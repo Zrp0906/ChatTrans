@@ -3,8 +3,28 @@ import TransCore
 
 /// Borderless floating panel that receives keyboard focus while the user is actively typing.
 final class StagingPanel: NSPanel {
+    /// Quick target-language switch shortcuts ⌘1...⌘6 inside the staging bar.
+    var onQuickLanguageIndex: ((Int) -> Void)?
+    /// Quick engine cycle shortcut ⌘E inside the staging bar.
+    var onCycleEngine: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if mods == [.command], let ch = event.charactersIgnoringModifiers?.lowercased() {
+            if let digit = Int(ch), (1...6).contains(digit) {
+                onQuickLanguageIndex?(digit - 1)
+                return true
+            }
+            if ch == "e" {
+                onCycleEngine?()
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 /// Manages the floating 2-step staging bar:
@@ -19,8 +39,10 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
     private let scrollView = NSScrollView()
 
     // Header elements
-    private let langBadge = NSTextField(labelWithString: "中 → EN")
-    private let engineButton = NSButton(title: "DeepL", target: nil, action: nil)
+    private let sourcePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let arrowLabel = NSTextField(labelWithString: "→")
+    private let targetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let enginePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let modeButton = NSButton(title: "", target: nil, action: nil)
     private let powerButton = NSButton(title: "", target: nil, action: nil)
     private let settingsButton = NSButton(title: "", target: nil, action: nil)
@@ -32,7 +54,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
     private let accentBar = NSView()
     private let previewLabel = NSTextField(wrappingLabelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
-    private let fixKeyButton = NSButton(title: "填写 API Key", target: nil, action: nil)
+    private let fixKeyButton = NSButton(title: "去配置密钥", target: nil, action: nil)
 
     // Footer hints
     private let footerDivider = NSBox()
@@ -42,10 +64,17 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
     // Dynamic layout constraints
     private var scrollHeightConstraint: NSLayoutConstraint!
     private var previewContainerHeightConstraint: NSLayoutConstraint!
+    private var previewLabelTrailingConstraint: NSLayoutConstraint!
 
-    private let panelWidth: CGFloat = 450
+    private let panelWidth: CGFloat = 504
+    private let sourceLanguages: [DeepLLanguage] = DeepLLanguage.allCases
+    private let targetLanguages: [DeepLLanguage] = DeepLLanguage.targetLanguages
+    private let engines: [TranslationEngine] = TranslationEngine.allCases
+    private let quickTargetLanguages: [DeepLLanguage] = [.en, .ja, .ko, .fr, .de, .zhHans]
+
     private var stateMachine = StagingStateMachine()
     private var translationTask: Task<Void, Never>?
+    private var requestGeneration: UInt64 = 0
     private var emptyDismissTask: Task<Void, Never>?
 
     private var previousApp: NSRunningApplication?
@@ -53,10 +82,13 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
     private var needsInitialKeyReplay = false
     private var isInjecting = false
     private var isOpeningSettings = false
+    private var isOpeningPopupMenu = false
     private var configObserverID: UUID?
 
     /// Fired right after StagingTextView becomes key & ready to receive replayed initial keystrokes.
     public var onReadyForKeyReplay: (() -> Void)?
+    /// Fired if staging bar failed to become key within timeout so TypingInterceptTap aborts handoff cleanly.
+    public var onCancelHandoff: (() -> Void)?
     /// Fired whenever staging bar visibility changes (so AppDelegate can arm/disarm TypingInterceptTap).
     public var onVisibilityChanged: ((_ isVisible: Bool) -> Void)?
     public var onInjectionCompleted: (() -> Void)?
@@ -65,7 +97,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
 
     public override init() {
         self.panel = StagingPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 450, height: 118),
+            contentRect: NSRect(x: 0, y: 0, width: 504, height: 118),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -87,6 +119,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         if let id = configObserverID {
             ConfigStore.shared.removeObserver(id)
         }
+        NotificationCenter.default.removeObserver(self)
     }
 
     public var isVisible: Bool {
@@ -119,6 +152,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
             anchor: anchor
         )
         panel.alphaValue = 1.0
+        visualEffect.state = .active
         panel.setFrame(frame, display: true)
 
         onVisibilityChanged?(true)
@@ -136,6 +170,12 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
                     return
                 }
             }
+            guard let self, self.needsInitialKeyReplay else { return }
+            self.needsInitialKeyReplay = false
+            self.onCancelHandoff?()
+            if !self.panel.isKeyWindow {
+                self.dismiss(restorePreviousApp: false)
+            }
         }
     }
 
@@ -143,6 +183,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
     public func dismiss(restorePreviousApp: Bool) {
         translationTask?.cancel()
         translationTask = nil
+        requestGeneration &+= 1
         emptyDismissTask?.cancel()
         emptyDismissTask = nil
 
@@ -152,6 +193,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         needsInitialKeyReplay = false
 
         let wasVisible = panel.isVisible
+        visualEffect.state = .inactive
         panel.orderOut(nil)
         if wasVisible {
             onVisibilityChanged?(false)
@@ -190,7 +232,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidResignKey(_ notification: Notification) {
-        guard panel.isVisible, !isInjecting, !isOpeningSettings else { return }
+        guard panel.isVisible, !isInjecting, !isOpeningSettings, !isOpeningPopupMenu else { return }
         dismiss(restorePreviousApp: false)
     }
 
@@ -206,12 +248,21 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
         panel.animationBehavior = .none
+        panel.onQuickLanguageIndex = { [weak self] idx in
+            guard let self, idx >= 0 && idx < self.quickTargetLanguages.count else { return }
+            let target = self.quickTargetLanguages[idx]
+            ConfigStore.shared.update { $0.stagingTargetLanguage = target }
+            self.retranslateIfShowingResult()
+        }
+        panel.onCycleEngine = { [weak self] in
+            self?.cycleEngine()
+        }
     }
 
     private func setupViews() {
         visualEffect.material = .popover
         visualEffect.blendingMode = .behindWindow
-        visualEffect.state = .active
+        visualEffect.state = .inactive
         visualEffect.wantsLayer = true
         visualEffect.layer?.cornerRadius = 14
         visualEffect.layer?.masksToBounds = true
@@ -223,21 +274,14 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         let headerView = NSView()
         headerView.translatesAutoresizingMaskIntoConstraints = false
 
-        langBadge.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        langBadge.textColor = .controlAccentColor
-        langBadge.wantsLayer = true
-        langBadge.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.13).cgColor
-        langBadge.layer?.cornerRadius = 5
-        langBadge.alignment = .center
-        langBadge.translatesAutoresizingMaskIntoConstraints = false
+        configureLanguagePopup(sourcePopup, languages: sourceLanguages, action: #selector(sourceLanguageChanged))
+        configureLanguagePopup(targetPopup, languages: targetLanguages, action: #selector(targetLanguageChanged))
 
-        engineButton.bezelStyle = .recessed
-        engineButton.isBordered = true
-        engineButton.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        engineButton.target = self
-        engineButton.action = #selector(switchEngineClicked)
-        engineButton.toolTip = "点击切换翻译引擎（DeepL / 有道）"
-        engineButton.translatesAutoresizingMaskIntoConstraints = false
+        arrowLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        arrowLabel.textColor = .tertiaryLabelColor
+        arrowLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        configureEnginePopup(enginePopup, action: #selector(engineChanged))
 
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -280,8 +324,10 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         settingsButton.toolTip = "偏好设置"
         settingsButton.translatesAutoresizingMaskIntoConstraints = false
 
-        headerView.addSubview(langBadge)
-        headerView.addSubview(engineButton)
+        headerView.addSubview(sourcePopup)
+        headerView.addSubview(arrowLabel)
+        headerView.addSubview(targetPopup)
+        headerView.addSubview(enginePopup)
         headerView.addSubview(spinner)
         headerView.addSubview(modeButton)
         headerView.addSubview(powerButton)
@@ -362,23 +408,30 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
 
         scrollHeightConstraint = scrollView.heightAnchor.constraint(equalToConstant: 40)
         previewContainerHeightConstraint = previewContainer.heightAnchor.constraint(equalToConstant: 0)
+        previewLabelTrailingConstraint = previewLabel.trailingAnchor.constraint(equalTo: previewContainer.trailingAnchor, constant: -14)
 
         NSLayoutConstraint.activate([
             headerView.topAnchor.constraint(equalTo: visualEffect.topAnchor, constant: 8),
-            headerView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor, constant: 14),
+            headerView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor, constant: 12),
             headerView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor, constant: -12),
-            headerView.heightAnchor.constraint(equalToConstant: 22),
+            headerView.heightAnchor.constraint(equalToConstant: 24),
 
-            langBadge.leadingAnchor.constraint(equalTo: headerView.leadingAnchor),
-            langBadge.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-            langBadge.widthAnchor.constraint(equalToConstant: 60),
-            langBadge.heightAnchor.constraint(equalToConstant: 19),
+            sourcePopup.leadingAnchor.constraint(equalTo: headerView.leadingAnchor),
+            sourcePopup.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            sourcePopup.heightAnchor.constraint(equalToConstant: 21),
 
-            engineButton.leadingAnchor.constraint(equalTo: langBadge.trailingAnchor, constant: 6),
-            engineButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-            engineButton.heightAnchor.constraint(equalToConstant: 20),
+            arrowLabel.leadingAnchor.constraint(equalTo: sourcePopup.trailingAnchor, constant: 3),
+            arrowLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
-            spinner.leadingAnchor.constraint(equalTo: engineButton.trailingAnchor, constant: 6),
+            targetPopup.leadingAnchor.constraint(equalTo: arrowLabel.trailingAnchor, constant: 3),
+            targetPopup.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            targetPopup.heightAnchor.constraint(equalToConstant: 21),
+
+            enginePopup.leadingAnchor.constraint(equalTo: targetPopup.trailingAnchor, constant: 6),
+            enginePopup.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            enginePopup.heightAnchor.constraint(equalToConstant: 21),
+
+            spinner.leadingAnchor.constraint(equalTo: enginePopup.trailingAnchor, constant: 6),
             spinner.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
             settingsButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor),
@@ -415,7 +468,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
             accentBar.widthAnchor.constraint(equalToConstant: 3),
 
             previewLabel.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 10),
-            previewLabel.trailingAnchor.constraint(equalTo: previewContainer.trailingAnchor, constant: -14),
+            previewLabelTrailingConstraint,
             previewLabel.topAnchor.constraint(equalTo: previewContainer.topAnchor, constant: 9),
 
             metaLabel.trailingAnchor.constraint(equalTo: previewContainer.trailingAnchor, constant: -14),
@@ -482,11 +535,118 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    private func configureLanguagePopup(_ popup: NSPopUpButton, languages: [DeepLLanguage], action: Selector) {
+        popup.controlSize = .small
+        popup.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        popup.bezelStyle = .recessed
+        popup.isBordered = true
+        popup.removeAllItems()
+        for lang in languages {
+            popup.addItem(withTitle: lang.displayName)
+        }
+        popup.target = self
+        popup.action = action
+        popup.translatesAutoresizingMaskIntoConstraints = false
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(popupMenuWillOpen),
+            name: NSPopUpButton.willPopUpNotification,
+            object: popup
+        )
+        if let menu = popup.menu {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(popupMenuDidClose),
+                name: NSMenu.didEndTrackingNotification,
+                object: menu
+            )
+        }
+    }
+
+    private func configureEnginePopup(_ popup: NSPopUpButton, action: Selector) {
+        popup.controlSize = .small
+        popup.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        popup.bezelStyle = .recessed
+        popup.isBordered = true
+        popup.removeAllItems()
+        for engine in engines {
+            popup.addItem(withTitle: engine.shortName)
+        }
+        popup.target = self
+        popup.action = action
+        popup.toolTip = "选择翻译引擎（快捷键 ⌘E 切换）"
+        popup.translatesAutoresizingMaskIntoConstraints = false
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(popupMenuWillOpen),
+            name: NSPopUpButton.willPopUpNotification,
+            object: popup
+        )
+        if let menu = popup.menu {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(popupMenuDidClose),
+                name: NSMenu.didEndTrackingNotification,
+                object: menu
+            )
+        }
+    }
+
     private func applyConfig(_ config: AppConfig) {
         textView.confirmKey = config.confirmKey
-        engineButton.title = config.activeEngine.shortName
+        textView.targetLanguageName = config.stagingTargetLanguage.displayName
         modeButton.title = config.deliveryMode.shortLabel
+        if let sIdx = sourceLanguages.firstIndex(of: config.stagingSourceLanguage) {
+            sourcePopup.selectItem(at: sIdx)
+        }
+        if let tIdx = targetLanguages.firstIndex(of: config.stagingTargetLanguage) {
+            targetPopup.selectItem(at: tIdx)
+        }
+        if let eIdx = engines.firstIndex(of: config.activeEngine) {
+            enginePopup.selectItem(at: eIdx)
+        }
         renderState()
+    }
+
+    private func retranslateIfShowingResult() {
+        let text = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty, (stateMachine.previewOutput != nil || stateMachine.errorMessage != nil || stateMachine.isTranslating) {
+            translationTask?.cancel()
+            translationTask = nil
+            requestGeneration &+= 1
+            stateMachine.invalidatePreviewForRetranslate()
+            handleConfirm(forceAutoSend: false)
+        }
+        panel.makeFirstResponder(textView)
+    }
+
+    @objc private func popupMenuWillOpen() {
+        isOpeningPopupMenu = true
+    }
+
+    @objc private func popupMenuDidClose() {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            self?.isOpeningPopupMenu = false
+        }
+    }
+
+    @objc private func sourceLanguageChanged() {
+        let idx = sourcePopup.indexOfSelectedItem
+        guard idx >= 0 && idx < sourceLanguages.count else { return }
+        let chosen = sourceLanguages[idx]
+        ConfigStore.shared.update { $0.stagingSourceLanguage = chosen }
+        retranslateIfShowingResult()
+    }
+
+    @objc private func targetLanguageChanged() {
+        let idx = targetPopup.indexOfSelectedItem
+        guard idx >= 0 && idx < targetLanguages.count else { return }
+        let chosen = targetLanguages[idx]
+        ConfigStore.shared.update { $0.stagingTargetLanguage = chosen }
+        retranslateIfShowingResult()
     }
 
     // MARK: - Actions & State Machine Integration
@@ -514,17 +674,19 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
 
         case .requestTranslation(let sourceText):
             translationTask?.cancel()
+            requestGeneration &+= 1
+            let gen = requestGeneration
             translationTask = Task { @MainActor [weak self] in
                 do {
                     let output = try await TranslationService.shared.translate(sourceText)
-                    guard !Task.isCancelled, let self else { return }
+                    guard !Task.isCancelled, let self, self.requestGeneration == gen else { return }
                     self.stateMachine.handleTranslationSuccess(output, for: sourceText)
                     self.renderState()
                     self.resizeKeepingBottomAnchored()
                 } catch is CancellationError {
                     return
                 } catch {
-                    guard let self else { return }
+                    guard let self, self.requestGeneration == gen else { return }
                     self.stateMachine.handleTranslationFailure(error.localizedDescription, for: sourceText)
                     self.renderState()
                     self.resizeKeepingBottomAnchored()
@@ -540,11 +702,13 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
             isInjecting = true
             translationTask?.cancel()
             translationTask = nil
+            requestGeneration &+= 1
             emptyDismissTask?.cancel()
             emptyDismissTask = nil
             textView.string = ""
             hasReceivedContentInSession = false
             needsInitialKeyReplay = false
+            visualEffect.state = .inactive
             panel.orderOut(nil)
             onVisibilityChanged?(false)
 
@@ -562,17 +726,19 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    @objc private func switchEngineClicked() {
+    @objc private func engineChanged() {
+        let idx = enginePopup.indexOfSelectedItem
+        guard idx >= 0 && idx < engines.count else { return }
+        let chosen = engines[idx]
+        ConfigStore.shared.update { $0.activeEngine = chosen }
+        retranslateIfShowingResult()
+    }
+
+    private func cycleEngine() {
         ConfigStore.shared.update { cfg in
             cfg.activeEngine = cfg.activeEngine.next
         }
-        // If already previewing or showing error, immediately re-translate with the newly selected engine!
-        let text = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty, (stateMachine.previewOutput != nil || stateMachine.errorMessage != nil) {
-            stateMachine.invalidatePreviewForRetranslate()
-            handleConfirm(forceAutoSend: false)
-        }
-        panel.makeFirstResponder(textView)
+        retranslateIfShowingResult()
     }
 
     @objc private func toggleDeliveryMode() {
@@ -611,15 +777,17 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
             previewDivider.isHidden = true
             previewContainer.isHidden = true
             fixKeyButton.isHidden = true
+            previewLabelTrailingConstraint.constant = -14
             previewLabel.stringValue = ""
             metaLabel.stringValue = ""
-            hintLabel.stringValue = "\(confirmLabel) 翻译 · \(cfg.confirmKey.editingSecondaryHint) · Esc 隐藏 · \(cfg.triggerHotkey.displayString) 关"
+            hintLabel.stringValue = "\(confirmLabel) 翻译 · ⌘1~6 切语种 · ⌘E 切引擎 · Esc 隐藏"
 
         case .translating:
             spinner.startAnimation(nil)
             previewDivider.isHidden = true
             previewContainer.isHidden = true
             fixKeyButton.isHidden = true
+            previewLabelTrailingConstraint.constant = -14
             hintLabel.stringValue = "\(cfg.activeEngine.shortName) 翻译中... · 退格修改 · Esc 取消"
 
         case .preview(let output):
@@ -627,6 +795,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
             previewDivider.isHidden = false
             previewContainer.isHidden = false
             fixKeyButton.isHidden = true
+            previewLabelTrailingConstraint.constant = -14
             accentBar.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
             previewLabel.textColor = .labelColor
             previewLabel.stringValue = output.translatedText
@@ -647,9 +816,16 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
             previewLabel.textColor = .systemOrange
             previewLabel.stringValue = message
             metaLabel.stringValue = ""
-            fixKeyButton.isHidden = cfg.hasAPIKey
+            let showFixButton = shouldShowFixKeyButton(message: message, config: cfg)
+            fixKeyButton.isHidden = !showFixButton
+            previewLabelTrailingConstraint.constant = showFixButton ? -108 : -14
             hintLabel.stringValue = "\(confirmLabel) 重试 · 退格修改 · Esc 隐藏"
         }
+    }
+
+    private func shouldShowFixKeyButton(message: String, config: AppConfig) -> Bool {
+        if !config.hasAPIKey { return true }
+        return message.contains("403") || message.contains("[108]") || message.contains("[110]") || message.contains("[202]") || message.contains("密钥") || message.contains("API Key")
     }
 
     private func computeInputHeight() -> CGFloat {
@@ -675,11 +851,12 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
             )
             return min(max(ceil(rect.height) + 30, 52), 160)
         case .error(_, let message):
-            let availableWidth = panelWidth - (ConfigStore.shared.config.hasAPIKey ? 42 : 140)
+            let showFixButton = shouldShowFixKeyButton(message: message, config: ConfigStore.shared.config)
+            let availableWidth = panelWidth - (showFixButton ? 136 : 42)
             let rect = (message as NSString).boundingRect(
                 with: NSSize(width: availableWidth, height: 80),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium)]
+                attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .medium)]
             )
             return max(ceil(rect.height) + 24, 48)
         }

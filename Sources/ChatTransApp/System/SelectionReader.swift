@@ -11,6 +11,8 @@ public enum SelectionReader {
         let items: [[NSPasteboard.PasteboardType: Data]]
     }
 
+    private static var isReadingViaClipboard = false
+
     public static func readSelectedText() async -> String? {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let myBundleID = Bundle.main.bundleIdentifier
@@ -82,6 +84,10 @@ public enum SelectionReader {
 
     private static func readSelectedTextViaClipboardFallback() async -> String? {
         guard AccessibilityPermission.isTrusted else { return nil }
+        guard !isReadingViaClipboard else { return nil }
+        isReadingViaClipboard = true
+        defer { isReadingViaClipboard = false }
+
         let pasteboard = NSPasteboard.general
         let snapshot = capturePasteboard(pasteboard)
 

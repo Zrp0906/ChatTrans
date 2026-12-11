@@ -22,6 +22,16 @@ public final class TypingInterceptTap: @unchecked Sendable {
         45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6
     ]
 
+    /// Additional keys buffered while staging panel is activating (~30-80ms) so fast typists' Space / candidate digits / Backspace never leak into the underlying chat box.
+    private static let handoffContinuationKeyCodes: Set<Int64> = letterKeyCodes.union([
+        Int64(kVK_Space), Int64(kVK_Delete),
+        Int64(kVK_ANSI_0), Int64(kVK_ANSI_1), Int64(kVK_ANSI_2), Int64(kVK_ANSI_3), Int64(kVK_ANSI_4),
+        Int64(kVK_ANSI_5), Int64(kVK_ANSI_6), Int64(kVK_ANSI_7), Int64(kVK_ANSI_8), Int64(kVK_ANSI_9),
+        Int64(kVK_ANSI_Comma), Int64(kVK_ANSI_Period), Int64(kVK_ANSI_Semicolon), Int64(kVK_ANSI_Quote),
+        Int64(kVK_ANSI_Slash), Int64(kVK_ANSI_Minus), Int64(kVK_ANSI_Equal),
+        Int64(kVK_ANSI_LeftBracket), Int64(kVK_ANSI_RightBracket)
+    ])
+
     private struct BufferedKey {
         let keyCode: CGKeyCode
         let flags: CGEventFlags
@@ -48,6 +58,8 @@ public final class TypingInterceptTap: @unchecked Sendable {
     public var onTypingStarted: (@MainActor () -> Void)?
     /// Invoked on MainActor when bare Return/Enter is pressed right after a read-only mouse text selection.
     public var onSelectionEnterTriggered: (@MainActor () -> Void)?
+    /// Invoked on MainActor when Tab or Escape is pressed in an external app (eliminates a duplicate global key monitor).
+    public var onFocusNavKeyPressed: (@MainActor () -> Void)?
 
     public init() {}
 
@@ -310,17 +322,37 @@ public final class TypingInterceptTap: @unchecked Sendable {
             lock.unlock()
 
             if shouldTriggerSelection {
-                DispatchQueue.main.async { [weak self] in
-                    Task { @MainActor [weak self] in
-                        self?.onSelectionEnterTriggered?()
-                    }
+                Task { @MainActor [weak self] in
+                    self?.onSelectionEnterTriggered?()
                 }
                 return nil
             }
             return Unmanaged.passUnretained(event)
         }
 
+        // Notify focus monitor on Tab / Escape without needing a second global NSEvent key monitor
+        if rawKeyCode == Int64(kVK_Tab) || rawKeyCode == Int64(kVK_Escape) {
+            lock.lock()
+            _isSelectionEnterArmed = false
+            if rawKeyCode == Int64(kVK_Escape) && _isHandingOff {
+                _isHandingOff = false
+                _handoffDeadline = 0
+                _bufferedKeys.removeAll()
+                _swallowedKeyCodes.removeAll()
+            }
+            let notifyFocus = _isArmed || !_isHandingOff
+            lock.unlock()
+            if notifyFocus {
+                Task { @MainActor [weak self] in
+                    self?.onFocusNavKeyPressed?()
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
         // Any other key clears pending selection-Enter trigger
+        let shiftOnly: CGEventFlags = flags.contains(.maskShift) ? .maskShift : []
+
         lock.lock()
         _isSelectionEnterArmed = false
         if _isHandingOff && now > _handoffDeadline {
@@ -330,33 +362,29 @@ public final class TypingInterceptTap: @unchecked Sendable {
             _bufferedKeys.removeAll()
             _swallowedKeyCodes.removeAll()
         }
-        lock.unlock()
 
-        // Only trigger staging bar on letter keys (a-z); Backspace/Space/Esc/Arrows pass cleanly
-        guard Self.letterKeyCodes.contains(rawKeyCode) else {
-            return Unmanaged.passUnretained(event)
-        }
-
-        let shiftOnly: CGEventFlags = flags.contains(.maskShift) ? .maskShift : []
-
-        lock.lock()
+        // While staging bar is activating, buffer continuation keys (letters, Space, candidate digits, Backspace, punctuation)
+        // so fast typists never leak Space or numbers into the underlying chat box!
         if _isHandingOff {
-            // Cap buffer to prevent runaway accumulation if staging panel fails to activate
-            if _bufferedKeys.count < 16 {
+            if Self.handoffContinuationKeyCodes.contains(rawKeyCode), _bufferedKeys.count < 24 {
                 _bufferedKeys.append(BufferedKey(keyCode: keyCode, flags: shiftOnly))
                 _swallowedKeyCodes.insert(keyCode)
                 lock.unlock()
                 return nil
-            } else {
-                _isHandingOff = false
-                _bufferedKeys.removeAll()
-                _swallowedKeyCodes.removeAll()
+            }
+            if !Self.handoffContinuationKeyCodes.contains(rawKeyCode) {
                 lock.unlock()
                 return Unmanaged.passUnretained(event)
             }
+            _isHandingOff = false
+            _bufferedKeys.removeAll()
+            _swallowedKeyCodes.removeAll()
+            lock.unlock()
+            return Unmanaged.passUnretained(event)
         }
 
-        guard _isArmed else {
+        // Only trigger staging bar on letter keys (a-z); Backspace/Space/Arrows pass cleanly when idle
+        guard _isArmed, Self.letterKeyCodes.contains(rawKeyCode) else {
             lock.unlock()
             return Unmanaged.passUnretained(event)
         }
@@ -368,10 +396,8 @@ public final class TypingInterceptTap: @unchecked Sendable {
         _swallowedKeyCodes.insert(keyCode)
         lock.unlock()
 
-        DispatchQueue.main.async { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.onTypingStarted?()
-            }
+        Task { @MainActor [weak self] in
+            self?.onTypingStarted?()
         }
         return nil
     }

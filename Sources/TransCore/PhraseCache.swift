@@ -1,9 +1,26 @@
 import Foundation
 
-/// Lightweight in-memory LRU + TTL cache for repeated Chinese -> English chat phrases.
+/// Full cached translation payload preserving detected language and optional dictionary details.
+public struct CachedTranslation: Equatable, Sendable {
+    public let translatedText: String
+    public let detectedSourceLanguage: String?
+    public let dictionaryDetails: String?
+
+    public init(
+        translatedText: String,
+        detectedSourceLanguage: String? = nil,
+        dictionaryDetails: String? = nil
+    ) {
+        self.translatedText = translatedText
+        self.detectedSourceLanguage = detectedSourceLanguage
+        self.dictionaryDetails = dictionaryDetails
+    }
+}
+
+/// Lightweight bounded in-memory LRU + TTL cache for repeated chat phrases.
 public actor PhraseCache {
     private struct Entry {
-        let translatedText: String
+        let value: CachedTranslation
         let expiresAt: Date
         var lastAccess: Date
     }
@@ -12,39 +29,56 @@ public actor PhraseCache {
     private let ttlSeconds: TimeInterval
     private var storage: [String: Entry] = [:]
 
-    public init(maxEntries: Int = 300, ttlSeconds: TimeInterval = 3600) {
+    public init(maxEntries: Int = 200, ttlSeconds: TimeInterval = 3600) {
         self.maxEntries = maxEntries
         self.ttlSeconds = ttlSeconds
     }
 
-    public func get(_ sourceText: String, now: Date = Date()) -> String? {
-        guard var entry = storage[sourceText] else { return nil }
+    public func getEntry(_ key: String, now: Date = Date()) -> CachedTranslation? {
+        guard var entry = storage[key] else { return nil }
         if entry.expiresAt <= now {
-            storage.removeValue(forKey: sourceText)
+            storage.removeValue(forKey: key)
             return nil
         }
         entry.lastAccess = now
-        storage[sourceText] = entry
-        return entry.translatedText
+        storage[key] = entry
+        return entry.value
     }
 
-    public func set(_ translatedText: String, for sourceText: String, now: Date = Date()) {
-        storage[sourceText] = Entry(
-            translatedText: translatedText,
+    public func setEntry(_ value: CachedTranslation, for key: String, now: Date = Date()) {
+        storage[key] = Entry(
+            value: value,
             expiresAt: now.addingTimeInterval(ttlSeconds),
             lastAccess: now
         )
+        if storage.count > maxEntries {
+            pruneExpired(now: now)
+        }
         if storage.count > maxEntries {
             evictOldest()
         }
     }
 
+    /// Backwards-compatible convenience getter returning only the translated text string.
+    public func get(_ sourceText: String, now: Date = Date()) -> String? {
+        getEntry(sourceText, now: now)?.translatedText
+    }
+
+    /// Backwards-compatible convenience setter storing a plain translated text string.
+    public func set(_ translatedText: String, for sourceText: String, now: Date = Date()) {
+        setEntry(CachedTranslation(translatedText: translatedText), for: sourceText, now: now)
+    }
+
     public func clear() {
-        storage.removeAll()
+        storage.removeAll(keepingCapacity: false)
     }
 
     public var count: Int {
         storage.count
+    }
+
+    private func pruneExpired(now: Date) {
+        storage = storage.filter { $0.value.expiresAt > now }
     }
 
     private func evictOldest() {

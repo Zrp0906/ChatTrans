@@ -9,11 +9,30 @@ public final class SelectionTriggerMonitor {
     public var onSelectionEnterArmedChanged: ((Bool) -> Void)?
 
     private var isRunning = false
+    private var isArmed = false
     private var mouseDownMonitor: Any?
     private var mouseUpMonitor: Any?
     private var appSwitchObserver: NSObjectProtocol?
     private var mouseDownPoint: NSPoint?
     private var disarmWorkItem: DispatchWorkItem?
+    private var evaluateWorkItem: DispatchWorkItem?
+
+    /// System/file-manager apps where bare Enter performs core OS actions (e.g. Finder file rename) and should not be hijacked.
+    nonisolated private static let excludedBundleIDs: Set<String> = [
+        "com.apple.finder",
+        "com.apple.dock",
+        "com.apple.loginwindow",
+        "com.apple.Spotlight",
+        "com.apple.systempreferences",
+        "com.apple.SystemSettings"
+    ]
+
+    /// UI chrome roles where a mouse drag/double-click is a control interaction rather than text selection.
+    nonisolated private static let nonSelectionChromeRoles: Set<String> = [
+        "AXButton", "AXToolbar", "AXScrollBar", "AXTitleBar", "AXSplitGroup",
+        "AXTabGroup", "AXOutline", "AXTable", "AXList", "AXSlider",
+        "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXMenu"
+    ]
 
     public init() {}
 
@@ -22,6 +41,7 @@ public final class SelectionTriggerMonitor {
         if let m = mouseUpMonitor { NSEvent.removeMonitor(m) }
         if let o = appSwitchObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         disarmWorkItem?.cancel()
+        evaluateWorkItem?.cancel()
     }
 
     public func start() {
@@ -29,9 +49,9 @@ public final class SelectionTriggerMonitor {
         isRunning = true
 
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.mouseDownPoint = NSEvent.mouseLocation
+            guard let self else { return }
+            self.mouseDownPoint = NSEvent.mouseLocation
+            if self.isArmed || self.evaluateWorkItem != nil {
                 self.disarmNow()
             }
         }
@@ -39,9 +59,7 @@ public final class SelectionTriggerMonitor {
         mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] event in
             let clickCount = event.clickCount
             let upPoint = NSEvent.mouseLocation
-            Task { @MainActor [weak self] in
-                self?.handleMouseUp(at: upPoint, clickCount: clickCount)
-            }
+            self?.handleMouseUp(at: upPoint, clickCount: clickCount)
         }
 
         appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -75,9 +93,14 @@ public final class SelectionTriggerMonitor {
     }
 
     public func disarmNow() {
+        evaluateWorkItem?.cancel()
+        evaluateWorkItem = nil
         disarmWorkItem?.cancel()
         disarmWorkItem = nil
-        onSelectionEnterArmedChanged?(false)
+        if isArmed {
+            isArmed = false
+            onSelectionEnterArmedChanged?(false)
+        }
     }
 
     private func handleMouseUp(at upPoint: NSPoint, clickCount: Int) {
@@ -86,7 +109,9 @@ public final class SelectionTriggerMonitor {
         mouseDownPoint = nil
 
         guard let front = NSWorkspace.shared.frontmostApplication,
-              front.bundleIdentifier != Bundle.main.bundleIdentifier else {
+              let bundleID = front.bundleIdentifier,
+              bundleID != Bundle.main.bundleIdentifier,
+              !Self.excludedBundleIDs.contains(bundleID) else {
             return
         }
 
@@ -102,56 +127,108 @@ public final class SelectionTriggerMonitor {
             return
         }
 
+        evaluateWorkItem?.cancel()
         let primaryHeight = CaretLocator.resolvePrimaryScreenHeight()
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 55_000_000)
-            guard let self, self.isRunning else { return }
-            guard let currentFront = NSWorkspace.shared.frontmostApplication,
-                  currentFront.processIdentifier == front.processIdentifier else {
-                return
-            }
+        let startPt = downPoint ?? upPoint
 
-            let shouldArm = await Task.detached(priority: .utility) {
-                Self.shouldArmEnterForSelection(
-                    in: currentFront,
-                    mouseUpAppKitPoint: upPoint,
-                    primaryScreenHeight: primaryHeight
-                )
-            }.value
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning else { return }
+                guard let currentFront = NSWorkspace.shared.frontmostApplication,
+                      currentFront.processIdentifier == front.processIdentifier else {
+                    return
+                }
 
-            guard self.isRunning else { return }
-            if shouldArm {
-                self.armTemporarily()
+                let shouldArm = await Task.detached(priority: .utility) {
+                    Self.shouldArmEnterForSelection(
+                        in: currentFront,
+                        mouseDownAppKitPoint: startPt,
+                        mouseUpAppKitPoint: upPoint,
+                        primaryScreenHeight: primaryHeight
+                    )
+                }.value
+
+                guard self.isRunning else { return }
+                if shouldArm {
+                    self.armTemporarily()
+                }
             }
         }
+        evaluateWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.055, execute: work)
     }
 
     /// Runs off the Main Thread with strict 150ms AX timeouts so a busy app never blocks UI or input.
     nonisolated private static func shouldArmEnterForSelection(
         in app: NSRunningApplication,
+        mouseDownAppKitPoint: NSPoint,
         mouseUpAppKitPoint: NSPoint,
         primaryScreenHeight: CGFloat
     ) -> Bool {
         guard AccessibilityPermission.isTrusted else { return false }
         let bundleID = app.bundleIdentifier ?? ""
+        let winAppKit = focusedWindowAppKitFrame(for: app, primaryScreenHeight: primaryScreenHeight)
+
+        // Ignore titlebar drags (window moving) and rightmost scrollbar drags across all apps!
+        if let winAppKit {
+            let titlebarMinY = winAppKit.maxY - 38
+            let scrollbarMinX = winAppKit.maxX - 18
+            if mouseDownAppKitPoint.y >= titlebarMinY || mouseUpAppKitPoint.y >= titlebarMinY {
+                return false
+            }
+            if mouseDownAppKitPoint.x >= scrollbarMinX && mouseUpAppKitPoint.x >= scrollbarMinX {
+                return false
+            }
+        }
 
         if InputFocusMonitor.customCanvasChatBundleIDs.contains(bundleID) {
-            if let winAppKit = focusedWindowAppKitFrame(for: app, primaryScreenHeight: primaryScreenHeight) {
+            if let winAppKit {
                 let composerTopY = winAppKit.minY + 155
-                return mouseUpAppKitPoint.y > composerTopY && winAppKit.contains(mouseUpAppKitPoint)
+                let headerBottomY = winAppKit.maxY - 54
+                let sidebarRightX = (winAppKit.width > 640) ? (winAppKit.minX + 195) : winAppKit.minX
+                let inMessagePane =
+                    mouseUpAppKitPoint.y > composerTopY &&
+                    mouseUpAppKitPoint.y < headerBottomY &&
+                    mouseUpAppKitPoint.x > sidebarRightX &&
+                    winAppKit.contains(mouseUpAppKitPoint)
+                return inMessagePane
             }
             return true
         }
 
-        return !InputFocusMonitor.isStandardEditableFocused(in: app)
+        // Reject editable inputs and interactive chrome controls (buttons, sidebars, tables, toolbars)
+        if InputFocusMonitor.isStandardEditableFocused(in: app) {
+            return false
+        }
+
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXSafeHelper.configureTimeouts(for: axApp, seconds: 0.15)
+        var focusedVal: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedVal) == .success,
+           let obj = focusedVal,
+           CFGetTypeID(obj) == AXUIElementGetTypeID() {
+            let elem = unsafeBitCast(obj, to: AXUIElement.self)
+            AXSafeHelper.configureTimeouts(for: elem, seconds: 0.15)
+            var roleVal: CFTypeRef?
+            if AXUIElementCopyAttributeValue(elem, kAXRoleAttribute as CFString, &roleVal) == .success,
+               let role = roleVal as? String,
+               nonSelectionChromeRoles.contains(role) {
+                return false
+            }
+        }
+
+        return true
     }
 
     private func armTemporarily() {
         disarmWorkItem?.cancel()
+        isArmed = true
         onSelectionEnterArmedChanged?(true)
 
         let item = DispatchWorkItem { [weak self] in
-            self?.onSelectionEnterArmedChanged?(false)
+            guard let self else { return }
+            self.isArmed = false
+            self.onSelectionEnterArmedChanged?(false)
         }
         disarmWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: item)

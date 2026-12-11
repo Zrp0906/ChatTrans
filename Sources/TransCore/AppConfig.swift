@@ -204,6 +204,10 @@ public struct AppConfig: Codable, Equatable, Sendable {
     public var selectionHotkey: HotkeySpec
     /// When true, pressing Enter right after drag/double-click selecting read-only text translates it immediately.
     public var enableEnterToTranslateSelection: Bool
+    /// Source language for the outgoing chat staging bar (default: Simplified Chinese).
+    public var stagingSourceLanguage: DeepLLanguage
+    /// Target language for the outgoing chat staging bar (default: English).
+    public var stagingTargetLanguage: DeepLLanguage
 
     public init(
         activeEngine: TranslationEngine = .deepl,
@@ -219,7 +223,9 @@ public struct AppConfig: Codable, Equatable, Sendable {
         isTranslationModeEnabled: Bool = true,
         isSelectionTranslateEnabled: Bool = true,
         selectionHotkey: HotkeySpec = .defaultSelectionHotkey,
-        enableEnterToTranslateSelection: Bool = true
+        enableEnterToTranslateSelection: Bool = true,
+        stagingSourceLanguage: DeepLLanguage = .zhHans,
+        stagingTargetLanguage: DeepLLanguage = .en
     ) {
         self.activeEngine = activeEngine
         self.deeplAPIKey = deeplAPIKey
@@ -235,6 +241,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.isSelectionTranslateEnabled = isSelectionTranslateEnabled
         self.selectionHotkey = selectionHotkey
         self.enableEnterToTranslateSelection = enableEnterToTranslateSelection
+        self.stagingSourceLanguage = stagingSourceLanguage
+        self.stagingTargetLanguage = stagingTargetLanguage
     }
 
     // Backwards-compatible decoding for existing V1 config.json files
@@ -254,6 +262,8 @@ public struct AppConfig: Codable, Equatable, Sendable {
         self.isSelectionTranslateEnabled = try c.decodeIfPresent(Bool.self, forKey: .isSelectionTranslateEnabled) ?? true
         self.selectionHotkey = try c.decodeIfPresent(HotkeySpec.self, forKey: .selectionHotkey) ?? .defaultSelectionHotkey
         self.enableEnterToTranslateSelection = try c.decodeIfPresent(Bool.self, forKey: .enableEnterToTranslateSelection) ?? true
+        self.stagingSourceLanguage = try c.decodeIfPresent(DeepLLanguage.self, forKey: .stagingSourceLanguage) ?? .zhHans
+        self.stagingTargetLanguage = try c.decodeIfPresent(DeepLLanguage.self, forKey: .stagingTargetLanguage) ?? .en
     }
 
     public var trimmedAPIKey: String {
@@ -314,6 +324,10 @@ public final class ConfigStore: @unchecked Sendable {
         lock.lock()
         var next = _config
         mutate(&next)
+        guard next != _config else {
+            lock.unlock()
+            return
+        }
         _config = next
         let snapshotObservers = Array(observers.values)
         lock.unlock()

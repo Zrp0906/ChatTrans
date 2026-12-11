@@ -5,7 +5,7 @@ import TransCore
 
 /// Minimal, clean Preferences Window (DeepL Key + Typing Staging Bar + Selection Translate + Accessibility).
 @MainActor
-public final class SettingsWindowController: NSObject {
+public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let viewModel: SettingsViewModel
 
@@ -34,11 +34,22 @@ public final class SettingsWindowController: NSObject {
             win.setContentSize(NSSize(width: 520, height: 640))
             win.center()
             win.isReleasedWhenClosed = false
+            win.delegate = self
             self.window = win
         }
 
+        viewModel.beginAccessibilityPollingIfNeeded()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    public func windowDidBecomeKey(_ notification: Notification) {
+        viewModel.refreshAccessibilityStatus()
+        viewModel.beginAccessibilityPollingIfNeeded()
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        viewModel.stopAccessibilityPolling()
     }
 }
 
@@ -60,6 +71,8 @@ final class SettingsViewModel: ObservableObject {
     @Published var autoSendKey: AutoSendKey = .enter
     @Published var enablePhraseCache: Bool = true
     @Published var isTranslationModeEnabled: Bool = true
+    @Published var stagingSourceLanguage: DeepLLanguage = .zhHans
+    @Published var stagingTargetLanguage: DeepLLanguage = .en
 
     @Published var isSelectionTranslateEnabled: Bool = true
     @Published var selectionHotkey: HotkeySpec = .defaultSelectionHotkey
@@ -80,6 +93,8 @@ final class SettingsViewModel: ObservableObject {
     private let onSelectionHotkeyChanged: (HotkeySpec) -> Bool
     private var keyMonitor: Any?
     private var axTimer: Timer?
+    private var configObserverID: UUID?
+    private var isReloadingFromStore = false
 
     init(
         onTriggerHotkeyChanged: @escaping (HotkeySpec) -> Bool,
@@ -88,10 +103,18 @@ final class SettingsViewModel: ObservableObject {
         self.onTriggerHotkeyChanged = onTriggerHotkeyChanged
         self.onSelectionHotkeyChanged = onSelectionHotkeyChanged
         reloadFromStore()
-        startAccessibilityPolling()
+        // Keep Settings live-synced whenever external UI (menu bar / ⌘E / ⌘2 / ⌥Space) updates ConfigStore
+        configObserverID = ConfigStore.shared.addObserver { [weak self] cfg in
+            Task { @MainActor [weak self] in
+                self?.applyExternalConfig(cfg)
+            }
+        }
     }
 
     deinit {
+        if let id = configObserverID {
+            ConfigStore.shared.removeObserver(id)
+        }
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -99,25 +122,33 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func reloadFromStore() {
-        let cfg = ConfigStore.shared.config
-        activeEngine = cfg.activeEngine
-        deeplAPIKey = cfg.deeplAPIKey
-        forceProEndpoint = cfg.forceProEndpoint
-        youdaoAppKey = cfg.youdaoAppKey
-        youdaoAppSecret = cfg.youdaoAppSecret
-        triggerHotkey = cfg.triggerHotkey
-        confirmKey = cfg.confirmKey
-        deliveryMode = cfg.deliveryMode
-        autoSendKey = cfg.autoSendKey
-        enablePhraseCache = cfg.enablePhraseCache
-        isTranslationModeEnabled = cfg.isTranslationModeEnabled
-        isSelectionTranslateEnabled = cfg.isSelectionTranslateEnabled
-        selectionHotkey = cfg.selectionHotkey
-        enableEnterToTranslateSelection = cfg.enableEnterToTranslateSelection
+        applyExternalConfig(ConfigStore.shared.config)
         isAccessibilityTrusted = AccessibilityPermission.isTrusted
     }
 
+    private func applyExternalConfig(_ cfg: AppConfig) {
+        isReloadingFromStore = true
+        defer { isReloadingFromStore = false }
+        if activeEngine != cfg.activeEngine { activeEngine = cfg.activeEngine }
+        if deeplAPIKey != cfg.deeplAPIKey { deeplAPIKey = cfg.deeplAPIKey }
+        if forceProEndpoint != cfg.forceProEndpoint { forceProEndpoint = cfg.forceProEndpoint }
+        if youdaoAppKey != cfg.youdaoAppKey { youdaoAppKey = cfg.youdaoAppKey }
+        if youdaoAppSecret != cfg.youdaoAppSecret { youdaoAppSecret = cfg.youdaoAppSecret }
+        if triggerHotkey != cfg.triggerHotkey { triggerHotkey = cfg.triggerHotkey }
+        if confirmKey != cfg.confirmKey { confirmKey = cfg.confirmKey }
+        if deliveryMode != cfg.deliveryMode { deliveryMode = cfg.deliveryMode }
+        if autoSendKey != cfg.autoSendKey { autoSendKey = cfg.autoSendKey }
+        if enablePhraseCache != cfg.enablePhraseCache { enablePhraseCache = cfg.enablePhraseCache }
+        if isTranslationModeEnabled != cfg.isTranslationModeEnabled { isTranslationModeEnabled = cfg.isTranslationModeEnabled }
+        if stagingSourceLanguage != cfg.stagingSourceLanguage { stagingSourceLanguage = cfg.stagingSourceLanguage }
+        if stagingTargetLanguage != cfg.stagingTargetLanguage { stagingTargetLanguage = cfg.stagingTargetLanguage }
+        if isSelectionTranslateEnabled != cfg.isSelectionTranslateEnabled { isSelectionTranslateEnabled = cfg.isSelectionTranslateEnabled }
+        if selectionHotkey != cfg.selectionHotkey { selectionHotkey = cfg.selectionHotkey }
+        if enableEnterToTranslateSelection != cfg.enableEnterToTranslateSelection { enableEnterToTranslateSelection = cfg.enableEnterToTranslateSelection }
+    }
+
     func saveChanges() {
+        guard !isReloadingFromStore else { return }
         ConfigStore.shared.update { cfg in
             cfg.activeEngine = activeEngine
             cfg.deeplAPIKey = deeplAPIKey
@@ -130,6 +161,8 @@ final class SettingsViewModel: ObservableObject {
             cfg.autoSendKey = autoSendKey
             cfg.enablePhraseCache = enablePhraseCache
             cfg.isTranslationModeEnabled = isTranslationModeEnabled
+            cfg.stagingSourceLanguage = stagingSourceLanguage
+            cfg.stagingTargetLanguage = stagingTargetLanguage
             cfg.isSelectionTranslateEnabled = isSelectionTranslateEnabled
             cfg.selectionHotkey = selectionHotkey
             cfg.enableEnterToTranslateSelection = enableEnterToTranslateSelection
@@ -301,15 +334,35 @@ final class SettingsViewModel: ObservableObject {
 
     func requestAccessibility() {
         AccessibilityPermission.requestPrompt()
-        isAccessibilityTrusted = AccessibilityPermission.isTrusted
+        refreshAccessibilityStatus()
+        beginAccessibilityPollingIfNeeded()
     }
 
-    private func startAccessibilityPolling() {
-        axTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.isAccessibilityTrusted = AccessibilityPermission.isTrusted
+    func refreshAccessibilityStatus() {
+        let trusted = AccessibilityPermission.isTrusted
+        isAccessibilityTrusted = trusted
+        if trusted {
+            stopAccessibilityPolling()
+        }
+    }
+
+    /// Only polls AX trust while the Settings window is open AND permission has not yet been granted (zero idle timers!).
+    func beginAccessibilityPollingIfNeeded() {
+        refreshAccessibilityStatus()
+        guard !isAccessibilityTrusted, axTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAccessibilityStatus()
             }
         }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        axTimer = timer
+    }
+
+    func stopAccessibilityPolling() {
+        axTimer?.invalidate()
+        axTimer = nil
     }
 }
 
@@ -435,6 +488,20 @@ struct SettingsView: View {
                     }
                 }
 
+                Picker("暂存区源语言", selection: $vm.stagingSourceLanguage) {
+                    ForEach(DeepLLanguage.allCases) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+                .onChange(of: vm.stagingSourceLanguage) { _, _ in vm.saveChanges() }
+
+                Picker("暂存区目标语言", selection: $vm.stagingTargetLanguage) {
+                    ForEach(DeepLLanguage.targetLanguages) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+                .onChange(of: vm.stagingTargetLanguage) { _, _ in vm.saveChanges() }
+
                 Picker("两步确认键", selection: $vm.confirmKey) {
                     ForEach(ConfirmKey.allCases) { key in
                         Text(key.displayName).tag(key)
@@ -459,7 +526,7 @@ struct SettingsView: View {
                     .onChange(of: vm.autoSendKey) { _, _ in vm.saveChanges() }
                 }
             } header: {
-                Label("发消息 · 打字暂存区（中 → 英）", systemImage: "keyboard")
+                Label("发消息 · 打字暂存区", systemImage: "keyboard")
             }
 
             Section {

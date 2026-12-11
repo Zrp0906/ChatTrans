@@ -81,6 +81,8 @@ struct PhraseCacheTests {
             $0.deliveryMode = .insertAndSend
             $0.autoSendKey = .cmdEnter
             $0.isTranslationModeEnabled = false
+            $0.stagingSourceLanguage = .zhHans
+            $0.stagingTargetLanguage = .ja
         }
 
         let reader = ConfigStore(fileURL: file)
@@ -89,6 +91,8 @@ struct PhraseCacheTests {
         #expect(reader.config.deliveryMode == .insertAndSend)
         #expect(reader.config.autoSendKey == .cmdEnter)
         #expect(reader.config.isTranslationModeEnabled == false)
+        #expect(reader.config.stagingSourceLanguage == .zhHans)
+        #expect(reader.config.stagingTargetLanguage == .ja)
         #expect(HotkeySpec.defaultTrigger.displayString == "⌥Space")
     }
 
@@ -98,5 +102,27 @@ struct PhraseCacheTests {
         let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(legacyJSON.utf8))
         #expect(decoded.deeplAPIKey == "old-key:fx")
         #expect(decoded.isTranslationModeEnabled == true)
+        #expect(decoded.stagingSourceLanguage == .zhHans)
+        #expect(decoded.stagingTargetLanguage == .en)
+    }
+
+    @Test("ConfigStore.update skips observer broadcast when config did not change")
+    func configStoreDeduplicatesNoOpUpdates() {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = ConfigStore(fileURL: tmpDir.appendingPathComponent("config.json"))
+
+        final class Counter: @unchecked Sendable { var value = 0 }
+        let calls = Counter()
+        store.addObserver { _ in calls.value += 1 }
+
+        store.update { $0.activeEngine = .deepl } // unchanged default
+        #expect(calls.value == 0)
+
+        store.update { $0.activeEngine = .youdao }
+        #expect(calls.value == 1)
+
+        store.update { $0.activeEngine = .youdao } // unchanged again
+        #expect(calls.value == 1)
     }
 }

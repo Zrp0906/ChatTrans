@@ -11,8 +11,12 @@ public final class StagingTextView: NSTextView {
         didSet { needsDisplay = true }
     }
 
+    public var targetLanguageName: String = "英语" {
+        didSet { needsDisplay = true }
+    }
+
     public var placeholderText: String {
-        "输入中文，按 \(confirmKey.shortLabel) 翻译..."
+        "输入内容，按 \(confirmKey.shortLabel) 翻译为\(targetLanguageName)..."
     }
 
     public var onConfirm: ((_ forceAutoSend: Bool) -> Void)?

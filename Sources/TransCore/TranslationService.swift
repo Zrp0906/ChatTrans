@@ -20,16 +20,17 @@ public final class TranslationService: @unchecked Sendable {
         self.cache = cache
     }
 
-    /// Translate Chinese -> English (used by the outgoing staging bar).
+    /// Translate using the configured outgoing staging bar language pair (default ZH -> EN).
     public func translate(
         _ rawText: String,
         overrideEngine: TranslationEngine? = nil,
         bypassCache: Bool = false
     ) async throws -> TranslationOutput {
-        try await translate(
+        let cfg = configStore.config
+        return try await translate(
             rawText,
-            source: .zhHans,
-            target: .en,
+            source: cfg.stagingSourceLanguage,
+            target: cfg.stagingTargetLanguage,
             overrideEngine: overrideEngine,
             bypassCache: bypassCache
         )
@@ -89,14 +90,15 @@ public final class TranslationService: @unchecked Sendable {
 
         let cacheKey = "\(engine.rawValue)|\(source.rawValue)->\(target.rawValue)|\(trimmed)"
         if cfg.enablePhraseCache && !bypassCache {
-            if let cached = await cache.get(cacheKey) {
+            if let cached = await cache.getEntry(cacheKey) {
                 return TranslationOutput(
                     sourceText: trimmed,
-                    translatedText: cached,
-                    detectedSourceLanguage: source.deeplSourceCode,
+                    translatedText: cached.translatedText,
+                    detectedSourceLanguage: cached.detectedSourceLanguage ?? source.deeplSourceCode,
                     sourceLanguage: source,
                     targetLanguage: target,
                     engine: engine,
+                    dictionaryDetails: cached.dictionaryDetails,
                     fromCache: true,
                     latencyMs: 0
                 )
@@ -124,7 +126,14 @@ public final class TranslationService: @unchecked Sendable {
         }
 
         if cfg.enablePhraseCache {
-            await cache.set(result.translatedText, for: cacheKey)
+            await cache.setEntry(
+                CachedTranslation(
+                    translatedText: result.translatedText,
+                    detectedSourceLanguage: result.detectedSourceLanguage,
+                    dictionaryDetails: result.dictionaryDetails
+                ),
+                for: cacheKey
+            )
         }
         return result
     }

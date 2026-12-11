@@ -11,8 +11,14 @@ struct YoudaoClientTests {
         #expect(YoudaoClient.truncateInput("123456789012345678901") == "1234567890212345678901")
 
         let longChinese = "今天天气真好我们晚上一起去吃个火锅顺便聊聊项目进度吧"
-        // 26 scalars: first 10 ("今天天气真好我们晚上") + "26" + last 10 ("锅顺便聊聊项目进度吧")
+        // 26 UTF-16 code units: first 10 ("今天天气真好我们晚上") + "26" + last 10 ("锅顺便聊聊项目进度吧")
         #expect(YoudaoClient.truncateInput(longChinese) == "今天天气真好我们晚上26锅顺便聊聊项目进度吧")
+
+        // Emoji counts as 2 UTF-16 code units (matching Youdao Java/JS server length calculation):
+        // "你好世界😊今天天气真好我们一起去吃饭吧！" -> 19 BMP chars + 1 emoji (2 UTF-16 units) = 21 UTF-16 units
+        let emojiText = "你好世界😊今天天气真好我们一起去吃饭吧！"
+        #expect(emojiText.utf16.count == 21)
+        #expect(YoudaoClient.truncateInput(emojiText) == "你好世界😊今天天气21好我们一起去吃饭吧！")
     }
 
     @Test("Youdao v3 SHA-256 signature and form request match official specification")
@@ -156,5 +162,49 @@ struct YoudaoClientTests {
         #expect(youdaoCached.translatedText == "Youdao Hello")
         #expect(youdaoCached.fromCache == true)
         #expect(mock.requestCount == 2)
+    }
+
+    @Test("Cache hit preserves detected source language and Youdao dictionary details")
+    func cacheHitPreservesMetadataAndDictionaryDetails() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = ConfigStore(fileURL: tmpDir.appendingPathComponent("config.json"))
+        store.update {
+            $0.activeEngine = .youdao
+            $0.youdaoAppKey = "yd-id"
+            $0.youdaoAppSecret = "yd-secret"
+            $0.enablePhraseCache = true
+        }
+
+        let mock = MockHTTPClient()
+        mock.handler = { req in
+            let json = """
+            {
+              "errorCode": "0",
+              "l": "en2zh-CHS",
+              "translation": ["发布"],
+              "basic": {
+                "us-phonetic": "rɪˈliːs",
+                "explains": ["v. 发布；释放", "n. 版本"]
+              }
+            }
+            """
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(json.utf8), resp)
+        }
+
+        let service = TranslationService(configStore: store, http: mock, cache: PhraseCache())
+
+        let first = try await service.translate("release", source: .auto, target: .zhHans)
+        #expect(first.fromCache == false)
+        #expect(first.detectedLanguage == .en)
+        #expect(first.dictionaryDetails == "/rɪˈliːs/\nv. 发布；释放\nn. 版本")
+
+        let second = try await service.translate("release", source: .auto, target: .zhHans)
+        #expect(second.fromCache == true)
+        #expect(second.detectedLanguage == .en)
+        #expect(second.dictionaryDetails == "/rɪˈliːs/\nv. 发布；释放\nn. 版本")
+        #expect(mock.requestCount == 1)
     }
 }

@@ -31,65 +31,92 @@ public final class InputFocusMonitor {
 
     private let axQueue = DispatchQueue(label: "com.chattrans.ax-focus", qos: .utility)
     private var isRunning = false
+    private var isSystemAsleep = false
     private var isEvaluating = false
     private var needsAnotherEvaluation = false
     private var pollTimer: Timer?
-    private var appActivateObserver: NSObjectProtocol?
+    private var debounceWorkItem: DispatchWorkItem?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var mouseMonitor: Any?
-    private var keyMonitor: Any?
 
     public init() {}
 
     deinit {
-        if let obs = appActivateObserver {
+        for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         if let m = mouseMonitor { NSEvent.removeMonitor(m) }
-        if let k = keyMonitor { NSEvent.removeMonitor(k) }
+        debounceWorkItem?.cancel()
         pollTimer?.invalidate()
     }
 
     public func start() {
         guard !isRunning else { return }
         isRunning = true
+        isSystemAsleep = false
 
-        // 1. App activation changes
-        appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let wsCenter = NSWorkspace.shared.notificationCenter
+
+        // 1. App activation changes (event-driven, zero polling needed)
+        workspaceObservers.append(wsCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                self?.evaluateNow()
+                self?.scheduleDebouncedEvaluation(delay: 0.05)
             }
-        }
+        })
 
-        // 2. Mouse clicks in other apps (clicking into or out of a chat input box)
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 40_000_000)
-                self?.evaluateNow()
-            }
-        }
-
-        // 3. Tab / Escape focus changes
-        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            let keyCode = Int(event.keyCode)
-            if keyCode == kVK_Tab || keyCode == kVK_Escape {
+        // 2. Sleep / display off / session switch -> pause background fallback polling to save battery
+        for sleepName in [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ] {
+            workspaceObservers.append(wsCenter.addObserver(
+                forName: sleepName,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 55_000_000)
-                    self?.evaluateNow()
+                    self?.isSystemAsleep = true
+                    self?.debounceWorkItem?.cancel()
                 }
-            }
+            })
         }
 
-        // 4. Gentle 1.5s fallback sync (coalesced, background queue)
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        for wakeName in [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ] {
+            workspaceObservers.append(wsCenter.addObserver(
+                forName: wakeName,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isSystemAsleep = false
+                    self?.scheduleDebouncedEvaluation(delay: 0.15)
+                }
+            })
+        }
+
+        // 3. Mouse clicks in other apps (debounced so rapid clicks never queue redundant AX calls)
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
+            self?.scheduleDebouncedEvaluation(delay: 0.05)
+        }
+
+        // 4. Low-power 4s fallback sync with 1.5s OS timer coalescing tolerance; completely skipped while user is idle (>12s) or asleep!
+        let timer = Timer(timeInterval: 4.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.evaluateNow()
+                self?.evaluateIfUserActive()
             }
         }
+        timer.tolerance = 1.5
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
 
         evaluateNow()
     }
@@ -97,32 +124,58 @@ public final class InputFocusMonitor {
     public func stop() {
         guard isRunning else { return }
         isRunning = false
+        isSystemAsleep = false
         isEvaluating = false
         needsAnotherEvaluation = false
         currentInput = nil
 
-        if let obs = appActivateObserver {
+        for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
-            appActivateObserver = nil
         }
+        workspaceObservers.removeAll()
         if let m = mouseMonitor {
             NSEvent.removeMonitor(m)
             mouseMonitor = nil
         }
-        if let k = keyMonitor {
-            NSEvent.removeMonitor(k)
-            keyMonitor = nil
-        }
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
         pollTimer?.invalidate()
         pollTimer = nil
         onInputFocusChanged?(nil)
     }
 
+    /// Lightweight debounced re-evaluation triggered by focus navigation keys (Tab/Esc) or mouse clicks.
+    public func scheduleDebouncedEvaluation(delay: TimeInterval = 0.055) {
+        guard isRunning, !isSystemAsleep else { return }
+        debounceWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.evaluateNow()
+        }
+        debounceWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func evaluateIfUserActive() {
+        guard isRunning, !isSystemAsleep else { return }
+        // Skip all background AX IPC when the user has been idle for >12 seconds (watching video / reading / away)
+        let idleSeconds = min(
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
+            min(
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown),
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .mouseMoved)
+            )
+        )
+        guard idleSeconds < 12.0 else { return }
+        evaluateNow()
+    }
+
     public func evaluateNow() {
-        guard isRunning else { return }
+        guard isRunning, !isSystemAsleep else { return }
         guard let front = NSWorkspace.shared.frontmostApplication else {
-            currentInput = nil
-            onInputFocusChanged?(nil)
+            if currentInput != nil {
+                currentInput = nil
+                onInputFocusChanged?(nil)
+            }
             return
         }
         if front.bundleIdentifier == Bundle.main.bundleIdentifier {
@@ -146,17 +199,15 @@ public final class InputFocusMonitor {
                 myBundleID: myBundleID,
                 primaryScreenHeight: primaryHeight
             )
-            DispatchQueue.main.async {
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.isEvaluating = false
-                    guard self.isRunning else { return }
-                    self.currentInput = info
-                    self.onInputFocusChanged?(info)
-                    if self.needsAnotherEvaluation {
-                        self.needsAnotherEvaluation = false
-                        self.evaluateNow()
-                    }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isEvaluating = false
+                guard self.isRunning else { return }
+                self.currentInput = info
+                self.onInputFocusChanged?(info)
+                if self.needsAnotherEvaluation {
+                    self.needsAnotherEvaluation = false
+                    self.evaluateNow()
                 }
             }
         }

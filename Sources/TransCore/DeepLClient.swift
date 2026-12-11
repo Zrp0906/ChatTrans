@@ -266,6 +266,9 @@ public final class URLSessionHTTPClient: HTTPClient, @unchecked Sendable {
         cfg.timeoutIntervalForRequest = timeoutInterval
         cfg.timeoutIntervalForResource = timeoutInterval + 5.0
         cfg.waitsForConnectivity = false
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpMaximumConnectionsPerHost = 2
         self.session = URLSession(configuration: cfg)
     }
 

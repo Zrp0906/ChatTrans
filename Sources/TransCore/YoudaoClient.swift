@@ -31,15 +31,15 @@ public struct YoudaoClient: Sendable {
         self.http = http
     }
 
-    /// Official Youdao v3 input truncation:
-    /// if length <= 20: input = q
-    /// if length > 20: input = first 10 chars + String(length) + last 10 chars
+    /// Official Youdao v3 input truncation (UTF-16 code-unit length matching Youdao's Java/JS backend):
+    /// if utf16.count <= 20: input = q
+    /// if utf16.count > 20: input = first 10 UTF-16 code units + String(utf16.count) + last 10 UTF-16 code units
     public static func truncateInput(_ text: String) -> String {
-        let scalars = Array(text.unicodeScalars)
-        let len = scalars.count
+        let units = Array(text.utf16)
+        let len = units.count
         guard len > 20 else { return text }
-        let head = String(String.UnicodeScalarView(scalars.prefix(10)))
-        let tail = String(String.UnicodeScalarView(scalars.suffix(10)))
+        let head = String(decoding: units.prefix(10), as: UTF16.self)
+        let tail = String(decoding: units.suffix(10), as: UTF16.self)
         return "\(head)\(len)\(tail)"
     }
 
