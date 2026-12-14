@@ -21,52 +21,44 @@ public enum AccessibilityPermission {
     }
 }
 
-/// Thread-safe helper that applies strict AX IPC timeouts (0.15s) and sets `AXManualAccessibility` at most once per PID.
-/// Never sets `AXEnhancedUserInterface` (which can break macOS Spaces switching and animations).
+/// Thread-safe helper that applies strict AX IPC timeouts (0.12s) and optionally sets `AXManualAccessibility`
+/// at most once per non-Apple PID (lightweight Electron caret/secure-field exposure).
+/// NEVER sets `AXEnhancedUserInterface` (zero Chrome Blink AX bloat, zero macOS window/Spaces lag).
 enum AXSafeHelper {
     private static let lock = NSLock()
-    private static var manualAXEnabledPIDs = Set<pid_t>()
+    private static var attemptedPIDs = Set<pid_t>()
 
-    /// Chromium / Electron bundle prefixes where one-time `AXManualAccessibility` enables web input exposure cleanly.
-    private static let chromiumBundleHints: [String] = [
-        "com.google.Chrome",
-        "com.microsoft.edgemac",
-        "com.brave.Browser",
-        "company.thebrowser.Browser",
-        "com.tinyspeck.slackmacgap",
-        "com.hnc.Discord",
-        "com.microsoft.VSCode",
-        "notion.id",
-        "com.electron."
-    ]
-
-    static func configureTimeouts(for element: AXUIElement, seconds: Float = 0.15) {
+    static func configureTimeouts(for element: AXUIElement, seconds: Float = 0.12) {
         AXUIElementSetMessagingTimeout(element, seconds)
     }
 
+    /// Tries Electron's `AXManualAccessibility = true` at most once per non-Apple PID.
+    /// Native apps and Chrome immediately return `.attributeUnsupported` and are cached with zero future IPC.
     static func enableManualAccessibilityOnceIfNeeded(pid: pid_t, bundleID: String, axApp: AXUIElement) {
-        let matchesChromium = chromiumBundleHints.contains(where: { bundleID.hasPrefix($0) || bundleID.contains("Electron") })
-        guard matchesChromium else { return }
+        if bundleID.hasPrefix("com.apple.") {
+            return
+        }
 
         lock.lock()
-        let alreadyDone = !manualAXEnabledPIDs.insert(pid).inserted
-        if manualAXEnabledPIDs.count > 128 {
-            manualAXEnabledPIDs.removeAll()
-            manualAXEnabledPIDs.insert(pid)
+        let alreadyDone = !attemptedPIDs.insert(pid).inserted
+        if attemptedPIDs.count > 128 {
+            attemptedPIDs.removeAll()
+            attemptedPIDs.insert(pid)
         }
         lock.unlock()
 
         if !alreadyDone {
-            AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
     }
 }
 
-/// Locates the active chat text caret or input box via Accessibility before our staging panel takes focus.
+/// Locates the active text caret or input box via Accessibility before our staging panel takes focus.
 public enum CaretLocator {
     public enum AnchorSource: Sendable {
         case exactCaret
         case focusedInputBox
+        case recentClick
         case focusedWindow
         case mouseFallback
     }
@@ -77,9 +69,55 @@ public enum CaretLocator {
         public let source: AnchorSource
     }
 
-    /// MUST be called BEFORE activating our own app so the target chat app still owns focus.
-    /// Uses a strict 150ms AX IPC timeout so a busy external app can never stall ChatTrans.
-    public static func locateActiveInput(frontmostApp: NSRunningApplication? = nil, primaryScreenHeight: CGFloat? = nil) -> Anchor {
+    /// Coarse container roles whose bounding boxes represent a whole window/webpage rather than a text input.
+    private static let coarseContainerRoles: Set<String> = [
+        "AXWindow", "AXApplication", "AXWebArea", "AXScrollArea",
+        "AXSplitGroup", "AXTabGroup", "AXToolbar", "AXSheet"
+    ]
+
+    /// Attempts to resolve a **precise** caret or small focused input box rect via Accessibility.
+    /// Returns `nil` when the app exposes only a whole window/webpage or no AX focus (so callers can
+    /// fall back cleanly to the user's exact recent mouse click position right inside the input box).
+    public static func locatePreciseInputAnchor(
+        frontmostApp: NSRunningApplication,
+        primaryScreenHeight: CGFloat,
+        preResolvedFocusedElement: AXUIElement?,
+        focusedRole: String
+    ) -> Anchor? {
+        guard AccessibilityPermission.isTrusted, let focusedElement = preResolvedFocusedElement else {
+            return nil
+        }
+
+        if let caretQuartz = readExactCaretBounds(from: focusedElement) {
+            return Anchor(rect: quartzToAppKit(caretQuartz, primaryHeight: primaryScreenHeight), source: .exactCaret)
+        }
+
+        guard !coarseContainerRoles.contains(focusedRole) else {
+            return nil
+        }
+
+        let bundleID = frontmostApp.bundleIdentifier ?? ""
+        let isCustomCanvasChat = InputFocusMonitor.customCanvasChatBundleIDs.contains(bundleID)
+
+        if let elemQuartz = readElementFrame(from: focusedElement),
+           elemQuartz.width >= 24, elemQuartz.height >= 12, elemQuartz.height <= 260 {
+            let isTooWideContainer = isCustomCanvasChat && elemQuartz.width > 640
+            if !isTooWideContainer {
+                return Anchor(rect: quartzToAppKit(elemQuartz, primaryHeight: primaryScreenHeight), source: .focusedInputBox)
+            }
+        }
+
+        return nil
+    }
+
+    /// MUST be called BEFORE activating our own app so the target app still owns focus.
+    /// Uses a strict 120ms AX IPC timeout so a busy external app can never stall ChatTrans.
+    public static func locateActiveInput(
+        frontmostApp: NSRunningApplication? = nil,
+        primaryScreenHeight: CGFloat? = nil,
+        preResolvedAppElement: AXUIElement? = nil,
+        preResolvedFocusedElement: AXUIElement? = nil
+    ) -> Anchor {
         let app = frontmostApp ?? NSWorkspace.shared.frontmostApplication
         let bundleID = app?.bundleIdentifier ?? ""
         let isCustomCanvasChat = InputFocusMonitor.customCanvasChatBundleIDs.contains(bundleID)
@@ -87,20 +125,22 @@ public enum CaretLocator {
 
         if AccessibilityPermission.isTrusted {
             let appElement: AXUIElement?
-            if let pid = app?.processIdentifier {
+            if let preResolvedAppElement {
+                appElement = preResolvedAppElement
+            } else if let pid = app?.processIdentifier {
                 let elem = AXUIElementCreateApplication(pid)
-                AXSafeHelper.configureTimeouts(for: elem, seconds: 0.15)
+                AXSafeHelper.configureTimeouts(for: elem, seconds: 0.12)
                 AXSafeHelper.enableManualAccessibilityOnceIfNeeded(pid: pid, bundleID: bundleID, axApp: elem)
                 appElement = elem
             } else {
                 let systemWide = AXUIElementCreateSystemWide()
-                AXSafeHelper.configureTimeouts(for: systemWide, seconds: 0.15)
+                AXSafeHelper.configureTimeouts(for: systemWide, seconds: 0.12)
                 var appValue: CFTypeRef?
                 if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appValue) == .success,
                    let appObj = appValue,
                    CFGetTypeID(appObj) == AXUIElementGetTypeID() {
                     let elem = unsafeBitCast(appObj, to: AXUIElement.self)
-                    AXSafeHelper.configureTimeouts(for: elem, seconds: 0.15)
+                    AXSafeHelper.configureTimeouts(for: elem, seconds: 0.12)
                     appElement = elem
                 } else {
                     appElement = nil
@@ -108,35 +148,35 @@ public enum CaretLocator {
             }
 
             if let appElement {
-                // 1. Inspect focused UI element (text caret or text input box)
-                var focusedValue: CFTypeRef?
-                if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedValue) == .success,
-                   let elemObj = focusedValue,
-                   CFGetTypeID(elemObj) == AXUIElementGetTypeID() {
-                    let focusedElement = unsafeBitCast(elemObj, to: AXUIElement.self)
-                    AXSafeHelper.configureTimeouts(for: focusedElement, seconds: 0.15)
-
-                    if let caretQuartz = readExactCaretBounds(from: focusedElement) {
-                        return Anchor(rect: quartzToAppKit(caretQuartz, primaryHeight: primaryHeight), source: .exactCaret)
+                // 1. Inspect focused UI element (reuse pre-resolved element when available to cut AX IPC)
+                let focusedElement: AXUIElement?
+                if let preResolvedFocusedElement {
+                    focusedElement = preResolvedFocusedElement
+                } else {
+                    var focusedValue: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedValue) == .success,
+                       let elemObj = focusedValue,
+                       CFGetTypeID(elemObj) == AXUIElementGetTypeID() {
+                        let elem = unsafeBitCast(elemObj, to: AXUIElement.self)
+                        AXSafeHelper.configureTimeouts(for: elem, seconds: 0.12)
+                        focusedElement = elem
+                    } else {
+                        focusedElement = nil
                     }
+                }
 
-                    if let elemQuartz = readElementFrame(from: focusedElement),
-                       elemQuartz.width >= 24, elemQuartz.height >= 12 {
-                        let isWholeSplitWindow = isCustomCanvasChat && elemQuartz.width > 640 && elemQuartz.height > 360
-                        if !isWholeSplitWindow {
-                            let adjustedQuartz: CGRect
-                            if elemQuartz.height > 260 {
-                                adjustedQuartz = CGRect(
-                                    x: elemQuartz.minX + 16,
-                                    y: elemQuartz.maxY - 70,
-                                    width: min(elemQuartz.width - 32, 440),
-                                    height: 40
-                                )
-                            } else {
-                                adjustedQuartz = elemQuartz
-                            }
-                            return Anchor(rect: quartzToAppKit(adjustedQuartz, primaryHeight: primaryHeight), source: .focusedInputBox)
-                        }
+                if let focusedElement {
+                    var roleVal: CFTypeRef?
+                    let focusedRole = (AXUIElementCopyAttributeValue(focusedElement, kAXRoleAttribute as CFString, &roleVal) == .success)
+                        ? (roleVal as? String ?? "")
+                        : ""
+                    if let app, let precise = locatePreciseInputAnchor(
+                        frontmostApp: app,
+                        primaryScreenHeight: primaryHeight,
+                        preResolvedFocusedElement: focusedElement,
+                        focusedRole: focusedRole
+                    ) {
+                        return precise
                     }
                 }
 

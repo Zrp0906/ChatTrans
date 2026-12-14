@@ -8,6 +8,7 @@ public final class StatusBarController: NSObject {
     private let menu = NSMenu()
 
     private let openMainWindowItem = NSMenuItem(title: "打开翻译窗口", action: #selector(openMainWindowClicked), keyEquivalent: "")
+    private let showStagingItem = NSMenuItem(title: "立即呼出暂存条", action: #selector(showStagingClicked), keyEquivalent: "")
     private let toggleModeItem = NSMenuItem(title: "翻译模式", action: #selector(toggleModeClicked), keyEquivalent: "")
     private let toggleSelectionItem = NSMenuItem(title: "划词翻译", action: #selector(toggleSelectionClicked), keyEquivalent: "")
     private let engineDeepLItem = NSMenuItem(title: "DeepL API", action: #selector(selectDeepLEngine), keyEquivalent: "")
@@ -24,9 +25,14 @@ public final class StatusBarController: NSObject {
     private var configObserverID: UUID?
 
     public var onOpenMainWindow: (() -> Void)?
+    public var onShowStagingNow: (() -> Void)?
     public var onToggleTranslationMode: (() -> Void)?
     public var onToggleSelectionTranslate: (() -> Void)?
     public var onOpenSettings: (() -> Void)?
+
+    public func refreshPermissionStatus() {
+        refreshUI(config: ConfigStore.shared.config)
+    }
 
     public override init() {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -50,11 +56,12 @@ public final class StatusBarController: NSObject {
     private func setupMenu() {
         menu.delegate = self
 
-        for item in [openMainWindowItem, toggleModeItem, toggleSelectionItem, engineDeepLItem, engineYoudaoItem, insertOnlyItem, insertAndSendItem, permissionItem, settingsItem, quitItem] {
+        for item in [openMainWindowItem, showStagingItem, toggleModeItem, toggleSelectionItem, engineDeepLItem, engineYoudaoItem, insertOnlyItem, insertAndSendItem, permissionItem, settingsItem, quitItem] {
             item.target = self
         }
 
         menu.addItem(openMainWindowItem)
+        menu.addItem(showStagingItem)
         menu.addItem(.separator())
         menu.addItem(toggleModeItem)
         menu.addItem(toggleSelectionItem)
@@ -116,6 +123,7 @@ public final class StatusBarController: NSObject {
 
     private func refreshUI(config: AppConfig) {
         let enabled = config.isTranslationModeEnabled
+        let axTrusted = AccessibilityPermission.isTrusted
 
         if let button = statusItem.button {
             let symbolName = enabled ? "character.bubble.fill" : "character.bubble"
@@ -124,11 +132,21 @@ public final class StatusBarController: NSObject {
                 button.image = symbol
             }
             button.imagePosition = .imageLeading
-            button.title = enabled ? " \(config.stagingTargetLanguage.shortName)" : ""
+            if enabled {
+                button.title = axTrusted
+                    ? " \(config.stagingTargetLanguage.shortName)"
+                    : " \(config.stagingTargetLanguage.shortName) ⚠"
+            } else {
+                button.title = ""
+            }
             button.alphaValue = enabled ? 1.0 : 0.6
-            button.toolTip = enabled
-                ? "左键打开翻译窗口（\(config.mainWindowHotkey.displayString)）· 右键打开菜单\n打字暂存已开启（目标：\(config.stagingTargetLanguage.displayName)，\(config.triggerHotkey.displayString) 关闭）"
-                : "左键打开翻译窗口（\(config.mainWindowHotkey.displayString)）· 右键打开菜单\n打字暂存已关闭（\(config.triggerHotkey.displayString) 开启）"
+            if enabled && !axTrusted {
+                button.toolTip = "⚠️ 辅助功能权限未生效，打字暂存无法监听按键（右键菜单 → 开启/重新授权；重新编译后请先移除再勾选）\n左键打开翻译窗口（\(config.mainWindowHotkey.displayString)）· 右键打开菜单"
+            } else {
+                button.toolTip = enabled
+                    ? "左键打开翻译窗口（\(config.mainWindowHotkey.displayString)）· 右键打开菜单\n打字暂存已开启（目标：\(config.stagingTargetLanguage.displayName)，\(config.triggerHotkey.displayString) 关闭）"
+                    : "左键打开翻译窗口（\(config.mainWindowHotkey.displayString)）· 右键打开菜单\n打字暂存已关闭（\(config.triggerHotkey.displayString) 开启）"
+            }
         }
 
         openMainWindowItem.title = "打开翻译窗口（\(config.mainWindowHotkey.displayString)）"
@@ -157,15 +175,19 @@ public final class StatusBarController: NSObject {
         insertOnlyItem.state = (config.deliveryMode == .insertOnly) ? .on : .off
         insertAndSendItem.state = (config.deliveryMode == .insertAndSend) ? .on : .off
 
-        if AccessibilityPermission.isTrusted {
+        if axTrusted {
             permissionItem.title = "辅助功能权限：已开启 ✓"
         } else {
-            permissionItem.title = "开启辅助功能权限..."
+            permissionItem.title = "⚠️ 开启/重新授权辅助功能权限..."
         }
     }
 
     @objc private func openMainWindowClicked() {
         onOpenMainWindow?()
+    }
+
+    @objc private func showStagingClicked() {
+        onShowStagingNow?()
     }
 
     @objc private func toggleModeClicked() {

@@ -130,8 +130,12 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         panel.isVisible
     }
 
-    /// Pop up the staging bar right above the focused chat input box when the user starts typing.
-    public func presentForTyping(targetApp: NSRunningApplication?, anchor: CaretLocator.Anchor) {
+    /// Pop up the staging bar right above the focused chat input box when the user starts typing or summons manually.
+    public func presentForTyping(
+        targetApp: NSRunningApplication?,
+        anchor: CaretLocator.Anchor,
+        expectKeyReplay: Bool = true
+    ) {
         if let targetApp, targetApp.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousApp = targetApp
         }
@@ -150,7 +154,7 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         stateMachine.reset()
         textView.string = ""
         hasReceivedContentInSession = false
-        needsInitialKeyReplay = true
+        needsInitialKeyReplay = expectKeyReplay
         isOpeningSettings = false
 
         applyConfig(ConfigStore.shared.config)
@@ -169,6 +173,8 @@ public final class StagingPanelController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(textView)
+
+        guard expectKeyReplay else { return }
 
         // Fallback safety timeout if windowDidBecomeKey never fires (never races with windowDidBecomeKey's 15ms TSM delay!)
         handoffTimeoutTask = Task { @MainActor [weak self] in

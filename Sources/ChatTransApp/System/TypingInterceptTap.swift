@@ -52,6 +52,11 @@ public final class TypingInterceptTap: @unchecked Sendable {
         }
     }
 
+    /// Common Cmd shortcuts that jump focus to a search/address bar (Cmd+L / Cmd+K / Cmd+F) so caret anchor stays synced.
+    private static let focusJumpCmdKeyCodes: Set<Int64> = [
+        Int64(kVK_ANSI_L), Int64(kVK_ANSI_K), Int64(kVK_ANSI_F)
+    ]
+
     private let lock = NSLock()
     private var _isArmed = false
     private var _isSelectionEnterArmed = false
@@ -75,8 +80,10 @@ public final class TypingInterceptTap: @unchecked Sendable {
     public var onTypingStarted: (@MainActor () -> Void)?
     /// Invoked on MainActor when bare Return/Enter is pressed right after a read-only mouse text selection.
     public var onSelectionEnterTriggered: (@MainActor () -> Void)?
-    /// Invoked on MainActor when Tab or Escape is pressed in an external app (eliminates a duplicate global key monitor).
+    /// Invoked on MainActor when Tab / Esc / Cmd+L/K/F moves focus so secure-field status & caret anchor stay fresh.
     public var onFocusNavKeyPressed: (@MainActor () -> Void)?
+    /// Invoked on MainActor if macOS forcefully disabled the tap and the circuit breaker stopped the tap thread.
+    public var onTapStoppedUnexpectedly: (@MainActor () -> Void)?
 
     public init() {}
 
@@ -112,6 +119,16 @@ public final class TypingInterceptTap: @unchecked Sendable {
         lock.lock()
         _isSelectionEnterArmed = armed
         lock.unlock()
+    }
+
+    /// Re-enables the Mach event tap if macOS silently disabled it (e.g. after sleep/wake) while the tap thread is still running.
+    public func ensureEnabledIfRunning() {
+        lifecycleLock.lock()
+        let tap = _isRunning ? eventTap : nil
+        lifecycleLock.unlock()
+        if let tap, !CGEvent.tapIsEnabled(tap: tap) {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
     }
 
     /// Start the session CGEventTap on its own dedicated background Thread/CFRunLoop.
@@ -318,11 +335,14 @@ public final class TypingInterceptTap: @unchecked Sendable {
             let rl = tapRunLoop
             let running = _isRunning && !_stopRequested
             if running && (tooManyTimeouts || type == .tapDisabledByUserInput) {
-                // Stop cleanly and mark not-running so AppDelegate can automatically recover on next focus event
+                // Stop cleanly and mark not-running so AppDelegate can automatically recover
                 _isRunning = false
                 lifecycleLock.unlock()
                 if let rl {
                     CFRunLoopStop(rl)
+                }
+                Task { @MainActor [weak self] in
+                    self?.onTapStoppedUnexpectedly?()
                 }
                 return Unmanaged.passUnretained(event)
             }
@@ -354,7 +374,8 @@ public final class TypingInterceptTap: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        // Never intercept Command / Control / Option / Fn(Globe) shortcuts (Spaces, Cmd+Tab, Cmd+C/V, etc.)
+        // Never intercept Command / Control / Option / Fn(Globe) shortcuts (Spaces, Cmd+Tab, Cmd+C/V, etc.).
+        // On Cmd+L/K/F (jump to address/search bar), notify focus monitor to refresh caret anchor & password check.
         let flags = event.flags
         if flags.contains(.maskCommand) ||
            flags.contains(.maskControl) ||
@@ -362,7 +383,13 @@ public final class TypingInterceptTap: @unchecked Sendable {
            flags.contains(.maskSecondaryFn) {
             lock.lock()
             _isSelectionEnterArmed = false
+            let shouldRefreshAnchor = flags.contains(.maskCommand) && !_isHandingOff && Self.focusJumpCmdKeyCodes.contains(rawKeyCode)
             lock.unlock()
+            if shouldRefreshAnchor {
+                Task { @MainActor [weak self] in
+                    self?.onFocusNavKeyPressed?()
+                }
+            }
             return Unmanaged.passUnretained(event)
         }
 

@@ -222,6 +222,7 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
 
     public var onOpenSettings: (() -> Void)?
     public var onVisibilityChanged: ((_ isVisible: Bool) -> Void)?
+    public var onKeyStatusChanged: ((_ isKey: Bool) -> Void)?
 
     public override init() {
         self.panel = SelectionPopupPanel(
@@ -257,6 +258,16 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
 
     public var isVisible: Bool {
         panel.isVisible
+    }
+
+    public var isKeyWindow: Bool {
+        panel.isKeyWindow
+    }
+
+    /// Dismisses the popup only when it is not pinned by the user (preserving pinned reference translations).
+    public func dismissIfNotPinned(restorePreviousApp: Bool = false) {
+        guard panel.isVisible, !isPinned else { return }
+        dismiss(restorePreviousApp: restorePreviousApp)
     }
 
     /// Show the interactive popup near `screenPoint` with `text` prefilled and auto-inferred languages.
@@ -412,8 +423,16 @@ public final class SelectionPopupController: NSObject, NSWindowDelegate {
 
     // MARK: - NSWindowDelegate
 
+    public func windowDidBecomeKey(_ notification: Notification) {
+        onKeyStatusChanged?(true)
+    }
+
     public func windowDidResignKey(_ notification: Notification) {
-        guard panel.isVisible, !isPinned, !isOpeningPopupMenu else { return }
+        if isPinned {
+            onKeyStatusChanged?(false)
+            return
+        }
+        guard panel.isVisible, !isOpeningPopupMenu else { return }
         dismiss(restorePreviousApp: false)
     }
 
