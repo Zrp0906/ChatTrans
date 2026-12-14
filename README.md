@@ -1,6 +1,6 @@
 # ChatTrans
 
-[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-blue.svg)](#安装方式)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-blue.svg)](#从源码构建与安装)
 [![macOS](https://img.shields.io/badge/macOS-Swift%206%20Native-orange.svg)](Sources/)
 [![Win/Linux](https://img.shields.io/badge/Windows%20%26%20Linux-Rust%20%2B%20Tauri%20v2-teal.svg)](desktop/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-green.svg)](LICENSE)
@@ -60,51 +60,69 @@
   - 支持 **DeepL API**（自动识别 `:fx` Free / Pro 端点）与 **有道智云翻译 API v3**（SHA-256 签名，国内直连快，查单词附带音标与词典释义）；
   - 可在菜单栏、偏好设置、主窗口、划词浮窗及暂存区一键切换引擎并对比译文；高频短句走本地分引擎内存缓存，0ms 秒出并省额度。
 
-## 安装方式
+## 从源码构建与安装
 
-### 方式一：下载安装包（推荐）
+本项目采用纯源码开源分发，不提供预编译 Release 安装包，请按以下对应平台步骤在本地克隆并构建使用：
 
-前往本仓库的 **Releases** 页面下载对应系统安装包：
+```bash
+git clone https://github.com/Zrp0906/ChatTrans.git
+cd ChatTrans
+```
 
-- **macOS 14+（原生 Swift 版）**：下载 `ChatTrans-v*.dmg`
-  1. 双击打开 `.dmg`，将 `ChatTrans.app` 拖入 `Applications` 文件夹；
-  2. **首次打开说明（社区自签名构建）**：首次从互联网下载打开若提示「无法验证开发者」或「已损坏，无法打开」，在终端执行一次：
-     ```bash
-     xattr -cr /Applications/ChatTrans.app
-     ```
-     或在「系统设置 → 隐私与安全性」底部点击 **仍要打开**。
-- **Windows 10/11（Rust + Tauri v2 版）**：下载 `ChatTrans_*_x64-setup.exe` 或 `.msi`
-  - 直接安装运行，无需额外配置系统权限；完整支持打字即弹暂存区（Win32 低级键盘钩子 + 光标定位，完整兼容微软拼音 / 搜狗 / 微信 / 小狼毫）、划词翻译（`Alt+D`）、主窗口与托盘常驻。
-- **Linux（Rust + Tauri v2 版）**：下载 `.deb` 或 `.AppImage`
-  - **X11 桌面**：推荐安装 `xdotool` 与 `xclip`（`sudo apt install xdotool xclip`），即可享受 `PRIMARY` 零剪贴板划词与无痕自动粘贴；
-  - **Wayland 桌面**：支持 `wl-paste` 划词与系统托盘左键呼出主窗口；因 Wayland 安全模型限制 X11 全局快捷键，建议在桌面环境绑定快捷键或切换 X11 会话使用，自动粘贴可选安装 `wtype`，未安装时确认后会自动复制到剪贴板。
-
-### 方式二：从源码本地构建
-
-#### macOS（原生 Swift 版，无需安装 Xcode）
+### macOS 14+（原生 Swift 版，无需安装 Xcode）
 
 系统要求：**macOS 14.0+** 与 macOS Command Line Tools（`xcode-select --install`）：
 
 ```bash
-# 构建 .app
+# 构建 .app（输出至 dist/ChatTrans.app）
 ./scripts/build_app.sh
-open dist/ChatTrans.app
 
-# 或打包可分发的 .dmg（含 SHA-256 校验文件）
+# 直接运行，或复制到 Applications 目录长期使用
+cp -R dist/ChatTrans.app /Applications/
+open /Applications/ChatTrans.app
+
+# 如需打包本地 .dmg 安装镜像
 ./scripts/package_dmg.sh
 ```
 
-#### Windows & Linux（`desktop/` Rust + Tauri v2 版）
+> 提示：首次运行后请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 `ChatTrans`，以启用打字即弹、光标跟随、自动填入与划词翻译。
 
-系统要求：**Rust stable** + **Node.js 20+**（Linux 需安装 `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev`）：
+### Windows 10/11（`desktop/` Rust + Tauri v2 版）
+
+系统要求：**Rust stable**、**Node.js 20+** 与 **Microsoft Visual Studio C++ Build Tools**（含 WebView2，Win10/11 通常已预装）：
 
 ```bash
 cd desktop
 npm ci
-npm run build            # 构建轻量 TypeScript 前端
-cd src-tauri && cargo test   # 运行 Rust 核心层单元测试
-cd .. && npx tauri build     # 生成 .exe/.msi（Windows）或 .deb/.AppImage（Linux）
+npm run build
+npx tauri build
 ```
+
+构建完成后，安装包会输出到：
+- `desktop/src-tauri/target/release/bundle/nsis/ChatTrans_*_x64-setup.exe`
+- `desktop/src-tauri/target/release/bundle/msi/ChatTrans_*_x64_en-US.msi`
+
+直接运行安装即可，无需额外系统权限；完整支持系统托盘常驻、打字即弹暂存区（Win32 低级键盘钩子 + UI Automation 密码框防护）、划词翻译（`Alt+D`）与独立主窗口。
+
+### Linux（`desktop/` Rust + Tauri v2 版）
+
+系统要求：**Rust stable**、**Node.js 20+** 与 GTK / WebKit 编译依赖（以 Ubuntu / Debian 为例）：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+  patchelf libgtk-3-dev libssl-dev
+
+cd desktop
+npm ci
+npm run build
+npx tauri build --bundles deb,appimage
+```
+
+构建完成后，安装包会输出到 `desktop/src-tauri/target/release/bundle/deb/` 与 `appimage/`：
+- **X11 桌面**：推荐安装 `xdotool` 与 `xclip`（`sudo apt install xdotool xclip`），即可享受 `PRIMARY` 零剪贴板划词与无痕自动粘贴；
+- **Wayland 桌面**：支持 `wl-paste` 划词与系统托盘左键呼出主窗口；因 Wayland 安全模型限制 X11 全局快捷键，建议在桌面环境绑定快捷键或切换 X11 会话使用，自动粘贴可选安装 `wtype`，未安装时确认后会自动复制到剪贴板。
 
 ## 首次使用配置
 
@@ -145,24 +163,21 @@ cd .. && npx tauri build     # 生成 .exe/.msi（Windows）或 .deb/.AppImage�
 | 换行 | `⇧Enter` | 暂存区、划词浮窗、主窗口输入换行 |
 | 关闭主窗口 / 收起浮窗 | `Esc` | 关闭主翻译窗口、收起当前暂存区（不关总开关）或关闭未钉住的划词浮窗（输入法组词时不触发） |
 
-## 开发与发版
+## 本地开发与测试
 
 ```bash
-# 运行单元测试（Swift Testing）
+# macOS Swift 单元测试（Swift Testing）
 ./scripts/test.sh
 
-# 本地构建 .app
+# macOS 本地构建 .app
 ./scripts/build_app.sh
 
-# 本地构建通用二进制（Apple Silicon + Intel）并打包 .dmg
+# macOS 本地构建通用二进制（Apple Silicon + Intel）并打包 .dmg
 BUILD_UNIVERSAL=1 ./scripts/package_dmg.sh
-```
 
-**自动发版（GitHub Actions）**：推送以 `v` 开头的版本标签即可自动运行测试、打包 Universal `.dmg` 与 `.sha256` 并创建 GitHub Release：
-
-```bash
-git tag v1.0.0
-git push origin v1.0.0
+# Windows / Linux 前端类型检查与 Rust 核心层单元测试
+cd desktop && npm ci && npm run build
+cd src-tauri && cargo test
 ```
 
 ## 路线图（Roadmap）
