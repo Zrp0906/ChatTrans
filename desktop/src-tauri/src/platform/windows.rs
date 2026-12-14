@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -15,24 +17,23 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationTextEditPattern, IUIAutomationValuePattern,
-    UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_PaneControlTypeId, UIA_TextEditPatternId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId,
+    CUIAutomation, IUIAutomation, SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
     VK_MENU, VK_OEM_1, VK_OEM_2, VK_OEM_4, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS,
     VK_OEM_PERIOD, VK_OEM_PLUS, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-    VK_SPACE,
+    VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallNextHookEx, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetGUIThreadInfo, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    PostThreadMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowsHookExW,
-    UnhookWindowsHookEx, GUITHREADINFO, GWL_STYLE, HHOOK, KBDLLHOOKSTRUCT, MSG, SMTO_ABORTIFHUNG,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    BringWindowToTop, CallNextHookEx, DispatchMessageW, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, PostThreadMessageW, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, EVENT_OBJECT_FOCUS,
+    EVENT_SYSTEM_FOREGROUND, GUITHREADINFO, GWL_STYLE, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+    SMTO_ABORTIFHUNG, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use super::{AnchorRect, InjectResult, PlatformCapabilities, TypingCallback};
@@ -46,6 +47,33 @@ const EM_GETPASSWORDCHAR: u32 = 0x00D2;
 struct BufferedKey {
     vk: u16,
     shift: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ClickAnchor {
+    hwnd: isize,
+    x: i32,
+    y: i32,
+    timestamp: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct CachedUiaAnchor {
+    hwnd: isize,
+    rect: AnchorRect,
+    timestamp: Instant,
+}
+
+#[derive(Default)]
+struct AnchorState {
+    last_click: Option<ClickAnchor>,
+    cached_uia: Option<CachedUiaAnchor>,
+}
+
+#[derive(Default)]
+struct ProbeSignal {
+    generation: u64,
+    stop: bool,
 }
 
 struct HookState {
@@ -71,20 +99,45 @@ impl Default for HookState {
 }
 
 static HOOK_STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
+static ANCHOR_STATE: OnceLock<Mutex<AnchorState>> = OnceLock::new();
+static PROBE_SIGNAL: OnceLock<(Mutex<ProbeSignal>, Condvar)> = OnceLock::new();
+
 static HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
 static HOOK_ARMED_HINT: AtomicBool = AtomicBool::new(false);
-static EXTERNAL_EDITABLE_FOCUSED: AtomicBool = AtomicBool::new(false);
-static FOCUS_WATCHER_STOP: AtomicBool = AtomicBool::new(false);
+/// Deny-only guard: `true` ONLY when foreground window is ChatTrans itself, a security/password app,
+/// or a password input field. Default is `false` so typing staging works universally everywhere.
+static SECURITY_BLOCKED: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static PREVIOUS_HWND: AtomicIsize = AtomicIsize::new(0);
+static MOUSE_DOWN_X: AtomicI32 = AtomicI32::new(0);
+static MOUSE_DOWN_Y: AtomicI32 = AtomicI32::new(0);
 static CLIPBOARD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn state() -> &'static Mutex<HookState> {
     HOOK_STATE.get_or_init(|| Mutex::new(HookState::default()))
 }
 
+fn anchor_state() -> &'static Mutex<AnchorState> {
+    ANCHOR_STATE.get_or_init(|| Mutex::new(AnchorState::default()))
+}
+
+fn probe_signal() -> &'static (Mutex<ProbeSignal>, Condvar) {
+    PROBE_SIGNAL.get_or_init(|| (Mutex::new(ProbeSignal::default()), Condvar::new()))
+}
+
 fn clipboard_lock() -> &'static Mutex<()> {
     CLIPBOARD_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn signal_security_probe() {
+    let (lock, cvar) = probe_signal();
+    if let Ok(mut sig) = lock.try_lock() {
+        sig.generation = sig.generation.wrapping_add(1);
+        cvar.notify_one();
+    } else if let Ok(mut sig) = lock.lock() {
+        sig.generation = sig.generation.wrapping_add(1);
+        cvar.notify_one();
+    }
 }
 
 pub fn capabilities() -> PlatformCapabilities {
@@ -93,7 +146,7 @@ pub fn capabilities() -> PlatformCapabilities {
         session: "win32".to_string(),
         supports_typing_autopopup: true,
         supports_auto_paste: true,
-        note: "Windows 原生支持低级键盘钩子（打字即弹）、UI Automation 密码框防护、光标定位及无痕粘贴自动发送，完整兼容微软拼音/搜狗/微信/小狼毫输入法。".to_string(),
+        note: "Windows 原生支持全局通用打字即弹（零轮询事件驱动）、密码框安全防护、光标/点击位置跟随及无痕粘贴自动发送，完整兼容浏览器、Electron 与微信/QQ等所有应用。".to_string(),
     }
 }
 
@@ -110,42 +163,74 @@ pub fn start_typing_hook(on_typing: TypingCallback) {
         return;
     }
 
-    FOCUS_WATCHER_STOP.store(false, Ordering::SeqCst);
-    EXTERNAL_EDITABLE_FOCUSED.store(false, Ordering::SeqCst);
+    SECURITY_BLOCKED.store(false, Ordering::SeqCst);
+    {
+        let (lock, _) = probe_signal();
+        if let Ok(mut sig) = lock.lock() {
+            sig.stop = false;
+            sig.generation = sig.generation.wrapping_add(1);
+        }
+    }
 
-    // 1. Background UI Automation focus watcher (keeps WH_KEYBOARD_LL strictly <0.01ms with zero blocking calls!)
+    // 1. Event-driven background COM/UIA worker (0% idle CPU — sleeps on Condvar, only runs on focus/click/Tab!)
     thread::Builder::new()
-        .name("chattrans-win-uia-focus".into())
+        .name("chattrans-win-security-probe".into())
         .spawn(|| unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let automation: Option<IUIAutomation> =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
 
-            while !FOCUS_WATCHER_STOP.load(Ordering::Relaxed) {
-                if HOOK_ARMED_HINT.load(Ordering::Relaxed) {
-                    let editable = inspect_external_editable_off_hook(automation.as_ref());
-                    EXTERNAL_EDITABLE_FOCUSED.store(editable, Ordering::Release);
-                    thread::sleep(Duration::from_millis(120));
+            let (lock, cvar) = probe_signal();
+            let mut last_seen_gen = 0u64;
+
+            loop {
+                let target_gen = {
+                    let mut sig = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    while !sig.stop && sig.generation == last_seen_gen {
+                        sig = match cvar.wait(sig) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if sig.stop {
+                        break;
+                    }
+                    // Coalesce burst WinEvent/click triggers over a tiny 35ms window into one UIA check
+                    let (sig, _) = match cvar.wait_timeout(sig, Duration::from_millis(35)) {
+                        Ok(res) => res,
+                        Err(_) => break,
+                    };
+                    if sig.stop {
+                        break;
+                    }
+                    sig.generation
+                };
+
+                last_seen_gen = target_gen;
+
+                if HOOK_ARMED_HINT.load(Ordering::Acquire) {
+                    probe_security_and_anchor_off_hook(automation.as_ref());
                 } else {
-                    EXTERNAL_EDITABLE_FOCUSED.store(false, Ordering::Release);
-                    thread::sleep(Duration::from_millis(240));
+                    SECURITY_BLOCKED.store(false, Ordering::Release);
                 }
             }
 
-            EXTERNAL_EDITABLE_FOCUSED.store(false, Ordering::Release);
             drop(automation);
             CoUninitialize();
         })
         .ok();
 
-    // 2. Low-level keyboard hook thread
+    // 2. Unified message-pump hook thread: WH_KEYBOARD_LL + WH_MOUSE_LL + WinEvent foreground/focus hooks
     thread::Builder::new()
         .name("chattrans-win-hook".into())
         .spawn(|| unsafe {
             let tid = GetCurrentThreadId();
             HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
 
-            let hook: HHOOK = match SetWindowsHookExW(
+            let kb_hook: HHOOK = match SetWindowsHookExW(
                 WH_KEYBOARD_LL,
                 Some(ll_keyboard_proc),
                 HINSTANCE::default(),
@@ -153,18 +238,58 @@ pub fn start_typing_hook(on_typing: TypingCallback) {
             ) {
                 Ok(h) => h,
                 Err(_) => {
-                    FOCUS_WATCHER_STOP.store(true, Ordering::SeqCst);
+                    let (lock, cvar) = probe_signal();
+                    if let Ok(mut sig) = lock.lock() {
+                        sig.stop = true;
+                        cvar.notify_all();
+                    }
                     HOOK_RUNNING.store(false, Ordering::SeqCst);
                     HOOK_THREAD_ID.store(0, Ordering::SeqCst);
                     return;
                 }
             };
 
+            let mouse_hook =
+                SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), HINSTANCE::default(), 0).ok();
+
+            let fg_event_hook: HWINEVENTHOOK = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                HMODULE::default(),
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+
+            let focus_event_hook: HWINEVENTHOOK = SetWinEventHook(
+                EVENT_OBJECT_FOCUS,
+                EVENT_OBJECT_FOCUS,
+                HMODULE::default(),
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+
+            // Standard Win32 message loop: DispatchMessageW delivers WINEVENT_OUTOFCONTEXT callbacks cleanly.
             // Check `.0 > 0` (NOT `.as_bool()`) so a `-1` error return exits cleanly instead of spinning forever!
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {}
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
 
-            let _ = UnhookWindowsHookEx(hook);
+            if !focus_event_hook.is_invalid() {
+                let _ = UnhookWinEvent(focus_event_hook);
+            }
+            if !fg_event_hook.is_invalid() {
+                let _ = UnhookWinEvent(fg_event_hook);
+            }
+            if let Some(mh) = mouse_hook {
+                let _ = UnhookWindowsHookEx(mh);
+            }
+            let _ = UnhookWindowsHookEx(kb_hook);
             HOOK_THREAD_ID.store(0, Ordering::SeqCst);
             HOOK_RUNNING.store(false, Ordering::SeqCst);
         })
@@ -172,9 +297,15 @@ pub fn start_typing_hook(on_typing: TypingCallback) {
 }
 
 pub fn stop_typing_hook() {
-    FOCUS_WATCHER_STOP.store(true, Ordering::SeqCst);
     HOOK_ARMED_HINT.store(false, Ordering::SeqCst);
-    EXTERNAL_EDITABLE_FOCUSED.store(false, Ordering::SeqCst);
+    SECURITY_BLOCKED.store(false, Ordering::SeqCst);
+    {
+        let (lock, cvar) = probe_signal();
+        if let Ok(mut sig) = lock.lock() {
+            sig.stop = true;
+            cvar.notify_all();
+        }
+    }
     {
         let mut st = state().lock().unwrap();
         st.armed = false;
@@ -182,6 +313,10 @@ pub fn stop_typing_hook() {
         st.handoff_deadline = None;
         st.buffered.clear();
         st.swallowed_vks.clear();
+    }
+    if let Ok(mut anchors) = anchor_state().lock() {
+        anchors.last_click = None;
+        anchors.cached_uia = None;
     }
     let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
     if tid != 0 {
@@ -193,11 +328,18 @@ pub fn stop_typing_hook() {
 
 pub fn set_typing_hook_armed(armed: bool) {
     HOOK_ARMED_HINT.store(armed, Ordering::SeqCst);
-    let mut st = state().lock().unwrap();
-    st.armed = armed;
-    if !armed && !st.handing_off {
-        st.buffered.clear();
-        st.swallowed_vks.clear();
+    {
+        let mut st = state().lock().unwrap();
+        st.armed = armed;
+        if !armed && !st.handing_off {
+            st.buffered.clear();
+            st.swallowed_vks.clear();
+        }
+    }
+    if armed {
+        // Optimistically clear stale block and run one async security/anchor probe for the current foreground window
+        SECURITY_BLOCKED.store(false, Ordering::Release);
+        signal_security_probe();
     }
 }
 
@@ -223,30 +365,34 @@ pub fn flush_and_replay_buffered_keys(expected_hwnd: isize) {
         return;
     }
 
-    // Verify our staging window actually owns foreground focus before replaying so keys never leak back to the chat box!
-    if expected_hwnd != 0 {
-        unsafe {
-            let fg = GetForegroundWindow();
-            if fg.0 as isize != expected_hwnd {
-                bring_window_to_front(expected_hwnd);
-                thread::sleep(Duration::from_millis(16));
-                if GetForegroundWindow().0 as isize != expected_hwnd {
-                    return;
+    thread::spawn(move || {
+        // Ensure our staging window actually owns Windows foreground focus before replaying buffered keystrokes
+        // so letters NEVER leak back into the underlying app if activation takes a few extra ms!
+        if expected_hwnd != 0 {
+            for _ in 0..8 {
+                let fg = unsafe { GetForegroundWindow().0 as isize };
+                if fg == expected_hwnd {
+                    break;
                 }
+                bring_window_to_front(expected_hwnd);
+                thread::sleep(Duration::from_millis(12));
+            }
+            if unsafe { GetForegroundWindow().0 as isize } != expected_hwnd {
+                return;
             }
         }
-    }
-
-    for k in keys {
-        send_replay_key(k.vk, k.shift);
-    }
+        thread::sleep(Duration::from_millis(12));
+        for item in keys {
+            send_replay_key(item.vk, item.shift);
+        }
+    });
 }
 
 pub fn capture_previous_window() {
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if !hwnd.0.is_null() && !is_own_window(hwnd) {
-            PREVIOUS_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && !is_own_window(fg) {
+            PREVIOUS_HWND.store(fg.0 as isize, Ordering::SeqCst);
         }
     }
 }
@@ -275,9 +421,12 @@ pub fn bring_window_to_front(raw_hwnd: isize) {
         };
         let target_tid = GetWindowThreadProcessId(target, None);
 
-        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let attached_target =
-            target_tid != 0 && target_tid != cur_tid && target_tid != fg_tid && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
 
         let _ = BringWindowToTop(target);
         let _ = SetForegroundWindow(target);
@@ -291,10 +440,16 @@ pub fn bring_window_to_front(raw_hwnd: isize) {
     }
 }
 
+/// Resolves the best screen anchor in physical pixels without blocking the hook thread:
+/// 1. Exact Win32 caret (`GetGUIThreadInfo`)
+/// 2. Fresh small UIA input bounding box (when fresher than the last mouse click)
+/// 3. Exact recent left-click coordinates inside the same foreground window (follows Google Search / WeChat / custom apps!)
+/// 4. Cached UIA input box -> split chat composer area -> current mouse cursor
 pub fn locate_active_anchor() -> Option<AnchorRect> {
     unsafe {
         let fg = GetForegroundWindow();
         if !fg.0.is_null() && !is_own_window(fg) {
+            let fg_raw = fg.0 as isize;
             let mut pid = 0u32;
             let tid = GetWindowThreadProcessId(fg, Some(&mut pid as *mut u32));
             let mut gui = GUITHREADINFO {
@@ -320,7 +475,39 @@ pub fn locate_active_anchor() -> Option<AnchorRect> {
                 }
             }
 
-            // 2. Fallback to chat window bottom-right composer area (physical pixels)
+            // 2 & 3. Fresh UIA input box vs exact recent left-click in the same foreground window
+            if let Ok(anchors) = anchor_state().try_lock() {
+                let now = Instant::now();
+                let matching_uia = anchors.cached_uia.filter(|u| u.hwnd == fg_raw);
+                let matching_click = anchors.last_click.filter(|c| {
+                    c.hwnd == fg_raw && now.duration_since(c.timestamp) < Duration::from_secs(120)
+                });
+
+                if let Some(uia) = matching_uia {
+                    let uia_is_fresher = match matching_click {
+                        Some(click) => uia.timestamp >= click.timestamp,
+                        None => true,
+                    };
+                    if uia_is_fresher {
+                        return Some(uia.rect);
+                    }
+                }
+
+                if let Some(click) = matching_click {
+                    return Some(AnchorRect {
+                        x: click.x - 20,
+                        y: click.y - 12,
+                        width: 40,
+                        height: 24,
+                    });
+                }
+
+                if let Some(uia) = matching_uia {
+                    return Some(uia.rect);
+                }
+            }
+
+            // 4. Fallback to chat window bottom-right composer area (for known split-pane chat apps when no click recorded)
             let mut rect = RECT::default();
             if GetWindowRect(fg, &mut rect).is_ok() {
                 let width = (rect.right - rect.left).max(200);
@@ -335,21 +522,15 @@ pub fn locate_active_anchor() -> Option<AnchorRect> {
                         height: 36,
                     });
                 }
-                return Some(AnchorRect {
-                    x: rect.left + (width - 460).max(0) / 2,
-                    y: rect.bottom - 110,
-                    width: 460.min(width),
-                    height: 36,
-                });
             }
         }
 
-        // 3. Mouse cursor fallback (physical pixels)
+        // 5. Mouse cursor fallback (physical pixels)
         let mut cursor = POINT::default();
         if GetCursorPos(&mut cursor).is_ok() {
             return Some(AnchorRect {
                 x: cursor.x - 20,
-                y: cursor.y - 10,
+                y: cursor.y - 12,
                 width: 40,
                 height: 24,
             });
@@ -417,7 +598,7 @@ pub fn inject_text(text: &str, auto_send: bool, auto_send_ctrl_enter: bool) -> I
                     pasted: false,
                     copied_only: false,
                     message: Some("无法访问系统剪贴板".into()),
-                }
+                };
             }
         }
     };
@@ -458,7 +639,71 @@ pub fn inject_text(text: &str, auto_send: bool, auto_send_ctrl_enter: bool) -> I
     }
 }
 
-// MARK: - Low-level keyboard hook (strictly non-blocking < 0.01ms) & Win32 UIA focus inspection
+// MARK: - Event-driven WinEvent / Mouse / Keyboard hooks (strictly non-blocking < 0.01ms)
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if !HOOK_ARMED_HINT.load(Ordering::Relaxed) {
+        return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        if let Ok(mut anchors) = anchor_state().try_lock() {
+            anchors.cached_uia = None;
+        }
+        SECURITY_BLOCKED.store(false, Ordering::Release);
+    }
+    signal_security_probe();
+}
+
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code < 0 {
+        return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+    }
+
+    let msg = wparam.0 as u32;
+    if msg != WM_LBUTTONDOWN && msg != WM_LBUTTONUP {
+        return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+    }
+
+    let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+    if msg == WM_LBUTTONDOWN {
+        MOUSE_DOWN_X.store(ms.pt.x, Ordering::Relaxed);
+        MOUSE_DOWN_Y.store(ms.pt.y, Ordering::Relaxed);
+        return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+    }
+
+    // WM_LBUTTONUP: record normal click position (ignore drags > 12px) so staging bar follows clicked inputs anywhere
+    if HOOK_ARMED_HINT.load(Ordering::Relaxed) {
+        let dx = (ms.pt.x - MOUSE_DOWN_X.load(Ordering::Relaxed)) as i64;
+        let dy = (ms.pt.y - MOUSE_DOWN_Y.load(Ordering::Relaxed)) as i64;
+        if dx * dx + dy * dy <= 144 {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() && !is_own_window(fg) {
+                if let Ok(mut anchors) = anchor_state().try_lock() {
+                    anchors.last_click = Some(ClickAnchor {
+                        hwnd: fg.0 as isize,
+                        x: ms.pt.x,
+                        y: ms.pt.y,
+                        timestamp: Instant::now(),
+                    });
+                    // Clear stale UIA anchor so clicking a new box immediately follows the new click!
+                    anchors.cached_uia = None;
+                }
+            }
+        }
+        SECURITY_BLOCKED.store(false, Ordering::Release);
+        signal_security_probe();
+    }
+
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code < 0 {
@@ -488,21 +733,41 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
     }
 
-    // Never intercept Ctrl / Alt / Win shortcuts
+    // Never intercept Ctrl / Alt / Win shortcuts; refresh anchor/security probe on Ctrl+L/K/F focus jumps
     let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
     let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
     let win = GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
     if ctrl || alt || win {
+        if ctrl
+            && !alt
+            && !win
+            && matches!(vk, 0x4C | 0x4B | 0x46)
+            && HOOK_ARMED_HINT.load(Ordering::Relaxed)
+        {
+            signal_security_probe();
+        }
         return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
     }
 
     if vk == VK_ESCAPE.0 {
-        let mut st = state().lock().unwrap();
-        if st.handing_off {
-            st.handing_off = false;
-            st.handoff_deadline = None;
-            st.buffered.clear();
-            st.swallowed_vks.clear();
+        {
+            let mut st = state().lock().unwrap();
+            if st.handing_off {
+                st.handing_off = false;
+                st.handoff_deadline = None;
+                st.buffered.clear();
+                st.swallowed_vks.clear();
+            }
+        }
+        if HOOK_ARMED_HINT.load(Ordering::Relaxed) {
+            signal_security_probe();
+        }
+        return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+    }
+
+    if vk == VK_TAB.0 {
+        if HOOK_ARMED_HINT.load(Ordering::Relaxed) {
+            signal_security_probe();
         }
         return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
     }
@@ -513,8 +778,8 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
     let mut trigger_callback: Option<TypingCallback> = None;
     let mut should_swallow = false;
 
-    // Fast lock-free check computed asynchronously by the background UIA focus watcher!
-    let external_editable = EXTERNAL_EDITABLE_FOCUSED.load(Ordering::Acquire);
+    // Fast lock-free deny-only check: armed universally for all external apps except password/security fields!
+    let security_blocked = SECURITY_BLOCKED.load(Ordering::Acquire);
 
     {
         let mut st = state().lock().unwrap();
@@ -531,19 +796,18 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             }
         }
 
-        if !should_swallow
-            && !st.handing_off
-            && st.armed
-            && external_editable
-            && is_letter_vk(vk)
-        {
-            st.handing_off = true;
-            st.handoff_deadline = Some(now + Duration::from_millis(750));
-            st.buffered.clear();
-            st.buffered.push(BufferedKey { vk, shift });
-            st.swallowed_vks.insert(vk);
-            trigger_callback = st.callback.clone();
-            should_swallow = true;
+        if !should_swallow && !st.handing_off && st.armed && !security_blocked && is_letter_vk(vk) {
+            // Fast synchronous own-window guard (< 0.002ms) so typing in our own window is never intercepted
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() && !is_own_window(fg) {
+                st.handing_off = true;
+                st.handoff_deadline = Some(now + Duration::from_millis(750));
+                st.buffered.clear();
+                st.buffered.push(BufferedKey { vk, shift });
+                st.swallowed_vks.insert(vk);
+                trigger_callback = st.callback.clone();
+                should_swallow = true;
+            }
         }
     }
 
@@ -588,128 +852,109 @@ unsafe fn is_own_window(hwnd: HWND) -> bool {
     pid == GetCurrentProcessId()
 }
 
-/// Runs off the hook thread using Windows UI Automation (to block browser/Electron password boxes and non-editable web pages)
-/// with a strict Win32 Edit-class fallback.
-unsafe fn inspect_external_editable_off_hook(automation: Option<&IUIAutomation>) -> bool {
+/// Event-driven background probe: ONLY blocks ChatTrans itself, security/password processes, and password inputs
+/// (`CurrentIsPassword` / `ES_PASSWORD`), while optionally caching a small UIA input box rect for anchor positioning.
+unsafe fn probe_security_and_anchor_off_hook(automation: Option<&IUIAutomation>) {
     let fg = GetForegroundWindow();
     if fg.0.is_null() || is_own_window(fg) {
-        return false;
+        SECURITY_BLOCKED.store(true, Ordering::Release);
+        return;
     }
 
     let mut pid = 0u32;
     let tid = GetWindowThreadProcessId(fg, Some(&mut pid as *mut u32));
-    let is_split_chat = is_split_chat_exe(pid);
 
-    // 1. Primary path: Windows UI Automation (handles Chrome, Edge, Firefox, Electron, UWP, Win32)
+    if is_security_process_exe(pid) {
+        SECURITY_BLOCKED.store(true, Ordering::Release);
+        return;
+    }
+
+    let mut is_password = false;
+    let mut uia_small_box: Option<AnchorRect> = None;
+
+    // 1. Check UIA focused element for password flag + optional small input box bounds
     if let Some(uia) = automation {
         if let Ok(elem) = uia.GetFocusedElement() {
-            if elem.CurrentProcessId().ok().map(|p| p as u32) == Some(GetCurrentProcessId()) {
-                return false;
+            let elem_pid = elem.CurrentProcessId().ok().map(|p| p as u32);
+            if elem_pid == Some(GetCurrentProcessId()) {
+                SECURITY_BLOCKED.store(true, Ordering::Release);
+                return;
             }
-            // NEVER intercept password inputs in ANY browser, Electron, or native app!
-            if elem.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
-                return false;
-            }
-            if !elem.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true) {
-                return false;
-            }
-
-            if let Ok(ctrl_type) = elem.CurrentControlType() {
-                if ctrl_type == UIA_EditControlTypeId || ctrl_type == UIA_ComboBoxControlTypeId {
-                    if let Ok(val_pat) =
-                        elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    {
-                        if val_pat
-                            .CurrentIsReadOnly()
-                            .map(|b| b.as_bool())
-                            .unwrap_or(false)
-                        {
-                            return false;
-                        }
-                    }
-                    return true;
-                }
-
-                if ctrl_type == UIA_DocumentControlTypeId {
-                    if let Ok(val_pat) =
-                        elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    {
-                        return !val_pat
-                            .CurrentIsReadOnly()
-                            .map(|b| b.as_bool())
-                            .unwrap_or(true);
-                    }
-                    if elem
-                        .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
-                        .is_ok()
-                    {
-                        return true;
-                    }
-                    // Read-only browser web pages have Document control type without editable patterns
-                    return false;
-                }
-
-                // Custom Qt/canvas chat apps (e.g. WeChat/QQ) sometimes expose only Pane/Custom/Window
-                if is_split_chat
-                    && (ctrl_type == UIA_CustomControlTypeId
-                        || ctrl_type == UIA_PaneControlTypeId
-                        || ctrl_type == UIA_WindowControlTypeId)
-                {
-                    return true;
-                }
-
-                // Buttons, links, tabs, lists, scrollbars, video players -> never intercept!
-                return false;
-            }
-        }
-    }
-
-    // 2. Fallback: classic Win32 Edit / RichEdit / caret inspection
-    let mut gui = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-
-    if GetGUIThreadInfo(tid, &mut gui).is_ok() {
-        let focus = if !gui.hwndFocus.0.is_null() {
-            gui.hwndFocus
-        } else {
-            fg
-        };
-
-        let cls = window_class_name(focus).to_ascii_lowercase();
-        let is_win32_edit = cls.contains("edit") || cls.contains("richedit");
-
-        // Only check ES_PASSWORD / EM_GETPASSWORDCHAR on actual Win32 Edit/RichEdit controls
-        if is_win32_edit {
-            let style = GetWindowLongW(focus, GWL_STYLE);
-            if (style & ES_PASSWORD) != 0 {
-                return false;
-            }
-            let mut pw_char = 0usize;
-            if SendMessageTimeoutW(
-                focus,
-                EM_GETPASSWORDCHAR,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                40,
-                Some(&mut pw_char as *mut usize),
-            )
-            .0 != 0
-                && pw_char != 0
+            if elem
+                .CurrentIsPassword()
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
             {
-                return false;
+                is_password = true;
+            } else if elem_pid == Some(pid) {
+                if let Ok(r) = elem.CurrentBoundingRectangle() {
+                    let w = r.right - r.left;
+                    let h = r.bottom - r.top;
+                    // Only treat genuinely input-sized boxes as UIA anchors (never whole webpages or windows!)
+                    if (24..=1100).contains(&w) && (12..=260).contains(&h) {
+                        uia_small_box = Some(AnchorRect {
+                            x: r.left,
+                            y: r.top,
+                            width: w,
+                            height: h,
+                        });
+                    }
+                }
             }
-            return true;
-        }
-
-        if !gui.hwndCaret.0.is_null() {
-            return true;
         }
     }
 
-    is_split_chat
+    // 2. Classic Win32 Edit/RichEdit password check (covers native Win32 dialogs where UIA may not report IsPassword)
+    if !is_password {
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gui).is_ok() {
+            let focus = if !gui.hwndFocus.0.is_null() {
+                gui.hwndFocus
+            } else {
+                fg
+            };
+            let cls = window_class_name(focus).to_ascii_lowercase();
+            if cls.contains("edit") || cls.contains("richedit") {
+                let style = GetWindowLongW(focus, GWL_STYLE);
+                if (style & ES_PASSWORD) != 0 {
+                    is_password = true;
+                } else {
+                    let mut pw_char = 0usize;
+                    if SendMessageTimeoutW(
+                        focus,
+                        EM_GETPASSWORDCHAR,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        40,
+                        Some(&mut pw_char as *mut usize),
+                    )
+                    .0 != 0
+                        && pw_char != 0
+                    {
+                        is_password = true;
+                    }
+                }
+            }
+        }
+    }
+
+    SECURITY_BLOCKED.store(is_password, Ordering::Release);
+
+    if let Ok(mut anchors) = anchor_state().lock() {
+        if is_password {
+            anchors.cached_uia = None;
+        } else if let Some(rect) = uia_small_box {
+            anchors.cached_uia = Some(CachedUiaAnchor {
+                hwnd: fg.0 as isize,
+                rect,
+                timestamp: Instant::now(),
+            });
+        }
+    }
 }
 
 unsafe fn window_class_name(hwnd: HWND) -> String {
@@ -718,9 +963,9 @@ unsafe fn window_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-unsafe fn is_split_chat_exe(pid: u32) -> bool {
+unsafe fn query_process_exe_lower(pid: u32) -> Option<String> {
     let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-        return false;
+        return None;
     };
     let mut buf = [0u16; 260];
     let mut size = buf.len() as u32;
@@ -733,9 +978,34 @@ unsafe fn is_split_chat_exe(pid: u32) -> bool {
     .is_ok();
     let _ = CloseHandle(handle);
     if !ok {
-        return false;
+        return None;
     }
-    let path = String::from_utf16_lossy(&buf[..size as usize]).to_ascii_lowercase();
+    Some(String::from_utf16_lossy(&buf[..size as usize]).to_ascii_lowercase())
+}
+
+unsafe fn is_security_process_exe(pid: u32) -> bool {
+    let Some(path) = query_process_exe_lower(pid) else {
+        return false;
+    };
+    [
+        "1password.exe",
+        "bitwarden.exe",
+        "keepass.exe",
+        "keepassxc.exe",
+        "lastpass.exe",
+        "credentialuibroker.exe",
+        "consent.exe",
+        "logonui.exe",
+        "lockapp.exe",
+    ]
+    .iter()
+    .any(|name| path.ends_with(name))
+}
+
+unsafe fn is_split_chat_exe(pid: u32) -> bool {
+    let Some(path) = query_process_exe_lower(pid) else {
+        return false;
+    };
     [
         "wechat.exe",
         "weixin.exe",

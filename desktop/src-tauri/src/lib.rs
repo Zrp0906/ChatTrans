@@ -76,7 +76,10 @@ fn position_floating_window(
     logical_height: f64,
     prefer_above: bool,
 ) {
-    let _ = win.set_size(Size::Logical(LogicalSize::new(logical_width, logical_height)));
+    let _ = win.set_size(Size::Logical(LogicalSize::new(
+        logical_width,
+        logical_height,
+    )));
 
     let Some(a) = anchor else {
         let _ = win.center();
@@ -89,10 +92,7 @@ fn position_floating_window(
         .find(|m| {
             let p = m.position();
             let s = m.size();
-            a.x >= p.x
-                && a.x < p.x + s.width as i32
-                && a.y >= p.y
-                && a.y < p.y + s.height as i32
+            a.x >= p.x && a.x < p.x + s.width as i32 && a.y >= p.y && a.y < p.y + s.height as i32
         })
         .or_else(|| win.primary_monitor().ok().flatten());
 
@@ -335,13 +335,17 @@ fn copy_to_clipboard(text: String) -> Result<(), String> {
 fn sync_typing_hook_armed(app: &AppHandle, state: &AppState) {
     let cfg = state.config_store.get();
     let staging_open = state.staging_visible.load(Ordering::SeqCst);
-    let selection_open = state.selection_visible.load(Ordering::SeqCst);
+    let selection_focused = app
+        .get_webview_window("selection")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
     let main_focused = app
         .get_webview_window("main")
         .and_then(|w| w.is_focused().ok())
         .unwrap_or(false);
 
-    let arm = cfg.is_translation_mode_enabled && !staging_open && !selection_open && !main_focused;
+    let arm =
+        cfg.is_translation_mode_enabled && !staging_open && !selection_focused && !main_focused;
     platform::set_typing_hook_armed(arm);
 }
 
@@ -349,9 +353,9 @@ fn open_staging_window(app: &AppHandle, anchor: Option<AnchorRect>, from_typing_
     let state = app.state::<AppState>();
     platform::set_typing_hook_armed(false);
 
-    if let Some(sel) = app.get_webview_window("selection") {
-        let _ = sel.hide();
-        state.selection_visible.store(false, Ordering::SeqCst);
+    // Notify selection popup on blur so unpinned popups close cleanly while pinned reference popups stay visible
+    if state.selection_visible.load(Ordering::SeqCst) {
+        let _ = app.emit_to("selection", "selection-blur", ());
     }
 
     let Some(win) = app.get_webview_window("staging") else {
@@ -478,10 +482,7 @@ fn register_hotkeys(app: &AppHandle, cfg: &AppConfig, strict: bool) -> Result<()
         }
         trigger_selection_translation(app);
     }) {
-        errors.push(format!(
-            "无法注册划词热键 {}：{e}",
-            cfg.selection_hotkey
-        ));
+        errors.push(format!("无法注册划词热键 {}：{e}", cfg.selection_hotkey));
     }
 
     if let Err(e) = gs.on_shortcut(main_shortcut, move |app, _shortcut, event| {
@@ -661,10 +662,16 @@ pub fn run() {
                     let st = app.state::<AppState>();
                     if label == "main" {
                         sync_typing_hook_armed(app, &st);
-                    } else if label == "staging" && !focused && st.staging_visible.load(Ordering::SeqCst) {
+                    } else if label == "staging"
+                        && !focused
+                        && st.staging_visible.load(Ordering::SeqCst)
+                    {
                         let _ = app.emit_to("staging", "staging-blur", ());
-                    } else if label == "selection" && !focused && st.selection_visible.load(Ordering::SeqCst) {
-                        let _ = app.emit_to("selection", "selection-blur", ());
+                    } else if label == "selection" {
+                        sync_typing_hook_armed(app, &st);
+                        if !focused && st.selection_visible.load(Ordering::SeqCst) {
+                            let _ = app.emit_to("selection", "selection-blur", ());
+                        }
                     }
                 }
                 _ => {}
